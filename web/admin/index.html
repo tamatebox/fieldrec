@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fieldrec 管理</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="admin.css">
+</head>
+<body>
+<header class="top"><h1>fieldrec <small>管理</small></h1></header>
+<main>
+  <form id="form" novalidate>
+    <h2 id="form-title">録音を足す</h2>
+
+    <fieldset id="genres" class="genres"></fieldset>
+    <div id="fields"></div>
+
+    <label>タイトル <input name="title" maxlength="120" autocomplete="off"></label>
+    <div class="row">
+      <label>録音日 <input type="date" name="recorded_on"></label>
+      <label class="grow">場所の名前 <input name="place" maxlength="120" placeholder="例：Doi Suthep"></label>
+    </div>
+
+    <div class="picker">
+      <p class="hint">位置：地図をクリックして印を置く（印はドラッグで動かせる）。写真に位置情報があれば、そこを入れる</p>
+      <div id="pick-map"></div>
+      <div class="row">
+        <label class="grow">緯度, 経度 <input name="coords" inputmode="decimal" autocomplete="off"
+          placeholder="地図で選ぶか、「35.0116, 135.7681」の形で貼る"></label>
+        <button type="button" id="photo-pos" hidden>写真の位置</button>
+        <button type="button" id="here">現在地</button>
+      </div>
+    </div>
+
+    <label>タグ <input name="tags" placeholder="スペースかカンマで区切る" autocomplete="off"></label>
+    <label>メモ <textarea name="note" rows="3" maxlength="4000"></textarea></label>
+
+    <div id="files">
+      <label>音声ファイル <input type="file" name="audio" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
+      <label>写真（10 枚まで） <input type="file" name="photos" accept="image/*" multiple></label>
+      <div id="previews" class="previews"></div>
+    </div>
+
+    <fieldset id="mastering" class="mastering-edit" hidden>
+      <legend>マスタリング</legend>
+      <div id="mastering-record"></div>
+      <div class="choices">
+        <label class="radio"><input type="radio" name="source" value="auto"> 原本から自動で作る</label>
+        <label class="radio"><input type="radio" name="source" value="master"> 自分のマスター（いちばん新しいもの）を、手を入れずに公開する</label>
+      </div>
+      <div class="row">
+        <label>頭を切る（秒） <input name="trim_start" inputmode="decimal" autocomplete="off"></label>
+        <label>終わりを切る（秒） <input name="trim_end" inputmode="decimal" autocomplete="off"></label>
+        <label>目標の音量（LUFS） <input name="target_lufs" inputmode="decimal" autocomplete="off"></label>
+        <label>リミッターで削ってよい量（dB） <input name="max_limit_db" inputmode="decimal" autocomplete="off"></label>
+      </div>
+      <p class="hint">空欄はジャンルの既定。切る長さは原本の頭と終わりから数える（原本は切らない）</p>
+      <div class="actions">
+        <button type="button" id="use-suggestion" hidden>切る候補を入れる</button>
+        <button type="button" id="plan-reset">既定に戻す</button>
+        <button type="button" id="plan-save" class="primary">マスタリングを保存してやり直す</button>
+      </div>
+      <div class="row">
+        <label class="grow">自分のマスターを上げる（前に上げたものも原本も残る）
+          <input type="file" name="master" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
+        <button type="button" id="master-upload">上げる</button>
+      </div>
+    </fieldset>
+
+    <div class="actions">
+      <button type="submit" id="submit" class="primary">アップロード</button>
+      <button type="button" id="cancel" hidden>やめる</button>
+    </div>
+    <progress id="progress" max="1" value="0" hidden></progress>
+    <p id="message" role="status"></p>
+  </form>
+
+  <section>
+    <h2>録音</h2>
+    <ul id="list" class="list"></ul>
+  </section>
+</main>
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script src="admin.js"></script>
+</body>
+</html>

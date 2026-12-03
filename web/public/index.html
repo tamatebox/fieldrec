@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>fieldrec — フィールド録音の地図</title>
+<meta name="description" content="世界各地で録った自然、音楽・祭り、ラジオの音を、地球儀から探して聴けます。">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="map" role="region" aria-label="録音の地図"></div>
+<header class="top">
+  <h1>fieldrec</h1>
+  <nav id="filters" aria-label="絞り込み"></nav>
+</header>
+<button id="list-toggle" class="list-toggle" aria-controls="panel" aria-expanded="false">一覧</button>
+<aside id="panel" hidden>
+  <div id="panel-list">
+    <div class="panel-head">
+      <p id="count" class="count"></p>
+      <button id="list-close" class="close" aria-label="一覧を閉じる">×</button>
+    </div>
+    <ul id="list" class="cards"></ul>
+  </div>
+  <article id="detail" hidden></article>
+</aside>
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,134 @@
+//! 公開ディレクトリ（静的ファイル一式）を作る。
+//!
+//! 公開ページは静的ファイルだけで動く。サーバーは録音を足したり直したりしたときに
+//! data/recordings.json を書き直すだけで、見る人の数に応じた処理はしない。
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use crate::config::Settings;
+use crate::db::{self, Photo, Recording};
+use crate::genres;
+
+/// 公開ページの HTML・JS・CSS。バイナリに埋め込み、公開ディレクトリに書き出す。
+const PUBLIC_ASSETS: &[(&str, &str)] = &[
+    ("index.html", include_str!("../web/public/index.html")),
+    ("app.js", include_str!("../web/public/app.js")),
+    ("style.css", include_str!("../web/public/style.css")),
+];
+
+pub fn audio_rel(id: &str) -> String {
+    format!("audio/{id}.mp3")
+}
+
+pub fn photo_rel(id: &str, position: i64, small: bool) -> String {
+    format!("photos/{id}-{position}{}.jpg", if small { "-s" } else { "" })
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+/// 埋め込んだ HTML などを公開ディレクトリへ写す（中身が変わったときだけ）。
+pub fn sync_static(public_dir: &Path) -> std::io::Result<()> {
+    for (name, body) in PUBLIC_ASSETS {
+        let dst = public_dir.join(name);
+        if std::fs::read(&dst).ok().as_deref() != Some(body.as_bytes()) {
+            write_atomic(&dst, body.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn feature(rec: &Recording, pics: &[Photo]) -> Value {
+    json!({
+        "type": "Feature",
+        "geometry": { "type": "Point", "coordinates": [rec.lon, rec.lat] },
+        "properties": {
+            "id": rec.id,
+            "title": rec.title,
+            "genre": rec.genre,
+            "details": rec.details,
+            "tags": rec.tags,
+            "note": rec.note,
+            "place": rec.place,
+            "date": rec.recorded_on,
+            "duration": (rec.duration.unwrap_or(0.0) * 10.0).round() / 10.0,
+            "audio": audio_rel(&rec.id),
+            "photos": pics.iter().map(|p| json!({
+                "src": photo_rel(&rec.id, p.position, false),
+                "thumb": photo_rel(&rec.id, p.position, true),
+                "w": p.width,
+                "h": p.height,
+            })).collect::<Vec<_>>(),
+        },
+    })
+}
+
+/// 公開中（一度でも MP3 ができた）録音の一覧と、ジャンルの定義を書き出す。件数を返す。
+/// マスタリングし直している間も、前の MP3 で一覧に残す。
+pub fn write_index(settings: &Settings) -> Result<usize, String> {
+    let conn = db::open(&settings.db_path()).map_err(|e| e.to_string())?;
+    let recs = db::list_published(&conn).map_err(|e| e.to_string())?;
+    let mut features = Vec::with_capacity(recs.len());
+    for r in &recs {
+        let pics = db::photos(&conn, &r.id).map_err(|e| e.to_string())?;
+        features.push(feature(r, &pics));
+    }
+    let data = settings.public_dir.join("data");
+    let index = json!({ "type": "FeatureCollection", "features": features });
+    write_atomic(&data.join("recordings.json"), index.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    write_atomic(&data.join("genres.json"), genres::definitions().to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(recs.len())
+}
+
+pub fn remove_public_files(settings: &Settings, id: &str, positions: &[i64]) {
+    let mut rels = vec![audio_rel(id)];
+    for &p in positions {
+        rels.push(photo_rel(id, p, false));
+        rels.push(photo_rel(id, p, true));
+    }
+    for rel in rels {
+        let _ = std::fs::remove_file(settings.public_dir.join(rel));
+    }
+}
+
+/// 公開ディレクトリを作り直し、設定があれば外へ同期する。同時には 1 つだけ動かす。
+pub struct Publisher {
+    settings: Arc<Settings>,
+    lock: Mutex<()>,
+}
+
+impl Publisher {
+    pub fn new(settings: Arc<Settings>) -> Self {
+        Publisher { settings, lock: Mutex::new(()) }
+    }
+
+    pub fn rebuild(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = sync_static(&self.settings.public_dir) {
+            eprintln!("公開ページの HTML を書けない: {e}");
+        }
+        match write_index(&self.settings) {
+            Ok(n) => eprintln!("公開ディレクトリを書き直した（{n} 件）"),
+            Err(e) => eprintln!("公開の一覧を書けない: {e}"),
+        }
+        let cmd = &self.settings.publish_cmd;
+        if !cmd.is_empty() {
+            match Command::new("sh").args(["-c", cmd]).output() {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => eprintln!("公開の同期に失敗した: {}", String::from_utf8_lossy(&out.stderr)),
+                Err(e) => eprintln!("公開の同期を起動できない: {e}"),
+            }
+        }
+    }
+}

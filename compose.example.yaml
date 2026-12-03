@@ -1,0 +1,48 @@
+# サーバーで動かすときの例。管理画面と公開ページを 1 つのホスト名で出し、
+# Cloudflare Access は /admin の下だけにかける。値は .env に書く（.env.example を参照）。
+# volumes の左側のディレクトリは先に作り、持ち主をコンテナのユーザー（1000:1000）にする。
+name: fieldrec
+
+services:
+  fieldrec:
+    image: ghcr.io/tamatebox/fieldrec:latest
+    container_name: fieldrec
+    restart: unless-stopped
+    user: "1000:1000"
+    # 手元の確認用（curl で /healthz など）。外からは cloudflared だけが届く
+    ports:
+      - "127.0.0.1:8090:8080"
+    environment:
+      FIELDREC_ACCESS_TEAM_DOMAIN: ${FIELDREC_ACCESS_TEAM_DOMAIN}
+      FIELDREC_ACCESS_AUD: ${FIELDREC_ACCESS_AUD}
+      # 公開ページもこのアプリが "/" で出す。MP3・写真・JS・CSS は Cloudflare のキャッシュが返す
+      FIELDREC_SERVE_PUBLIC: "1"
+    volumes:
+      # DB（速いディスク）
+      - ./data:/data
+      # 原本とアップロード途中のファイル（大きなディスクでよい。同じファイルシステムに置くと移動が一瞬）
+      - ./originals:/originals
+      # 公開する静的ファイル（MP3・写真が増えていく）
+      - ./public:/public
+    mem_limit: 256m
+    cpus: 2
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: fieldrec-cloudflared
+    restart: unless-stopped
+    # トンネルの行き先（Cloudflare 側で決める）は http://fieldrec:8080
+    command: tunnel --metrics 127.0.0.1:20246 run
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    depends_on:
+      - fieldrec

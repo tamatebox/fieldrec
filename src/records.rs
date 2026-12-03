@@ -1,0 +1,293 @@
+//! 録音のメタデータの検査と、原本フォルダの決まりごと。
+
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::db::{Photo, Recording};
+use crate::genres;
+
+pub const TITLE_MAX: usize = 120;
+pub const PLACE_MAX: usize = 120;
+pub const NOTE_MAX: usize = 4000;
+pub const TAG_MAX: usize = 40;
+pub const TAGS_MAX: usize = 20;
+pub const PHOTOS_MAX: usize = 10;
+
+/// 画面から来るメタデータ。作成ではすべて、編集では渡した項目だけを見る。
+#[derive(Debug, Default, Deserialize)]
+pub struct MetaInput {
+    pub title: Option<String>,
+    pub genre: Option<String>,
+    pub details: Option<Value>,
+    pub tags: Option<Value>,
+    pub note: Option<String>,
+    pub place: Option<String>,
+    pub recorded_on: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+}
+
+/// 検査済みのメタデータ。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Meta {
+    pub title: String,
+    pub genre: String,
+    pub details: Map<String, Value>,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub place: String,
+    pub recorded_on: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+fn text(value: Option<&str>, limit: usize, label: &str, required: bool) -> Result<String, String> {
+    let t = value.unwrap_or("").trim().to_string();
+    if required && t.is_empty() {
+        return Err(format!("{label}を入れてください"));
+    }
+    if t.chars().count() > limit {
+        return Err(format!("{label}は {limit} 文字までです"));
+    }
+    Ok(t)
+}
+
+pub fn normalize_tags(value: Option<&Value>) -> Result<Vec<String>, String> {
+    let raw: Vec<String> = match value {
+        None | Some(Value::Null) => vec![],
+        Some(Value::String(s)) => {
+            s.split(|c: char| c == ',' || c == '、' || c.is_whitespace()).map(String::from).collect()
+        }
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(String::from).ok_or("タグは文字で渡してください".to_string()))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("タグはリストか、カンマ・スペース区切りの文字で渡してください".into()),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for t in raw {
+        let t = t.trim().trim_start_matches(['#', '＃']).trim().to_string();
+        if t.is_empty() {
+            continue;
+        }
+        if t.chars().count() > TAG_MAX {
+            return Err(format!("タグは 1 つ {TAG_MAX} 文字までです"));
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    if out.len() > TAGS_MAX {
+        return Err(format!("タグは {TAGS_MAX} 個までです"));
+    }
+    Ok(out)
+}
+
+/// YYYY-MM-DD で、実在する日付か。
+pub fn valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let digits = |r: std::ops::Range<usize>| s[r].bytes().all(|c| c.is_ascii_digit());
+    if !(digits(0..4) && digits(5..7) && digits(8..10)) {
+        return false;
+    }
+    let (y, m, d): (u32, u32, u32) =
+        (s[0..4].parse().unwrap(), s[5..7].parse().unwrap(), s[8..10].parse().unwrap());
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1900..=2200).contains(&y) && (1..=days).contains(&d)
+}
+
+fn coords(lat: Option<f64>, lon: Option<f64>) -> Result<Option<(f64, f64)>, String> {
+    match (lat, lon) {
+        (None, None) => Ok(None),
+        (Some(la), Some(lo)) => {
+            if !(-90.0..=90.0).contains(&la) || !(-180.0..=180.0).contains(&lo) {
+                return Err("緯度・経度が範囲外です".into());
+            }
+            let r = |x: f64| (x * 1e6).round() / 1e6;
+            Ok(Some((r(la), r(lo))))
+        }
+        _ => Err("緯度と経度は両方渡してください".into()),
+    }
+}
+
+/// 作成のときの検査。場所と録音日は必須。
+pub fn validate_new(input: &MetaInput) -> Result<Meta, String> {
+    let genre = input.genre.as_deref().and_then(genres::get).ok_or("ジャンルを選んでください")?;
+    let recorded_on = input.recorded_on.clone().unwrap_or_default();
+    if !valid_date(&recorded_on) {
+        return Err("録音日は YYYY-MM-DD で渡してください".into());
+    }
+    let (lat, lon) = coords(input.lat, input.lon)?.ok_or("場所を地図で選んでください")?;
+    Ok(Meta {
+        title: text(input.title.as_deref(), TITLE_MAX, "タイトル", true)?,
+        genre: genre.key.into(),
+        details: genres::validate_details(genre, input.details.as_ref())?,
+        tags: normalize_tags(input.tags.as_ref())?,
+        note: text(input.note.as_deref(), NOTE_MAX, "メモ", false)?,
+        place: text(input.place.as_deref(), PLACE_MAX, "場所の名前", false)?,
+        recorded_on,
+        lat,
+        lon,
+    })
+}
+
+/// 編集。渡された項目だけを rec に当てる。ジャンルが変わってマスタリングをやり直すなら true。
+pub fn apply_patch(rec: &mut Recording, input: &MetaInput) -> Result<bool, String> {
+    let mut remaster = false;
+    if let Some(g) = &input.genre {
+        let genre = genres::get(g).ok_or("ジャンルを選んでください")?;
+        if genre.key != rec.genre {
+            rec.genre = genre.key.into();
+            // 前のジャンルの選択肢は使えないので、渡されなければ空にする
+            rec.details = Map::new();
+            remaster = true;
+        }
+    }
+    let genre = genres::get(&rec.genre).ok_or("ジャンルが不明です")?;
+    if input.details.is_some() {
+        rec.details = genres::validate_details(genre, input.details.as_ref())?;
+    }
+    if input.title.is_some() {
+        rec.title = text(input.title.as_deref(), TITLE_MAX, "タイトル", true)?;
+    }
+    if input.tags.is_some() {
+        rec.tags = normalize_tags(input.tags.as_ref())?;
+    }
+    if input.note.is_some() {
+        rec.note = text(input.note.as_deref(), NOTE_MAX, "メモ", false)?;
+    }
+    if input.place.is_some() {
+        rec.place = text(input.place.as_deref(), PLACE_MAX, "場所の名前", false)?;
+    }
+    if let Some(d) = &input.recorded_on {
+        if !valid_date(d) {
+            return Err("録音日は YYYY-MM-DD で渡してください".into());
+        }
+        rec.recorded_on = d.clone();
+    }
+    if let Some((lat, lon)) = coords(input.lat, input.lon)? {
+        rec.lat = lat;
+        rec.lon = lon;
+    }
+    Ok(remaster)
+}
+
+/// 読みやすい ID：録音日 + 乱数（例 20261215-3fa9c1）。
+pub fn new_id(recorded_on: &str) -> String {
+    let mut b = [0u8; 3];
+    getrandom::fill(&mut b).expect("乱数が取れません");
+    format!("{}-{:02x}{:02x}{:02x}", recorded_on.replace('-', ""), b[0], b[1], b[2])
+}
+
+pub fn is_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 15
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'-'
+        && b[9..].iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+/// 画面が作るアップロード ID（UUID の小文字）か。
+pub fn is_upload_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
+}
+
+/// 元のファイル名の拡張子（小文字・英数字 1〜5 文字）。無ければ空。
+pub fn safe_ext(name: &str) -> String {
+    match Path::new(name).extension().and_then(|e| e.to_str()) {
+        Some(e) if (1..=5).contains(&e.len()) && e.bytes().all(|c| c.is_ascii_alphanumeric()) => {
+            format!(".{}", e.to_ascii_lowercase())
+        }
+        _ => String::new(),
+    }
+}
+
+/// 原本のフォルダに、メタデータの写しを置く（DB が無くても原本だけで中身がわかるように）。
+pub fn write_meta_json(folder: &Path, rec: &Recording, pics: &[Photo]) -> std::io::Result<()> {
+    let data = json!({
+        "id": rec.id, "title": rec.title, "genre": rec.genre, "details": rec.details,
+        "tags": rec.tags, "note": rec.note, "lat": rec.lat, "lon": rec.lon, "place": rec.place,
+        "recorded_on": rec.recorded_on, "audio_file": rec.audio_file, "audio_name": rec.audio_name,
+        "created_at": rec.created_at,
+        // 自分のマスター（master-<n>.<拡張子>）と、マスタリングの上書き（use_master なら最後のマスターを公開）
+        "masters": rec.masters, "plan": rec.plan,
+        "photos": pics.iter().map(|p| json!({"file": p.file, "name": p.name})).collect::<Vec<_>>(),
+    });
+    let tmp = folder.join("meta.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&data).unwrap_or_default())?;
+    std::fs::rename(tmp, folder.join("meta.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> MetaInput {
+        MetaInput {
+            title: Some(" 夜明けの森 ".into()),
+            genre: Some("nature".into()),
+            details: Some(json!({"sounds": ["鳥"]})),
+            tags: Some(json!("#dawn, 鳥　朝")),
+            recorded_on: Some("2026-12-15".into()),
+            lat: Some(18.7883),
+            lon: Some(98.9853),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn validates_a_new_recording() {
+        let m = validate_new(&input()).unwrap();
+        assert_eq!(m.title, "夜明けの森");
+        assert_eq!(m.tags, vec!["dawn", "鳥", "朝"]);
+        assert_eq!(m.details.get("sounds").unwrap(), &json!(["鳥"]));
+    }
+
+    #[test]
+    fn location_and_date_are_required() {
+        assert!(validate_new(&MetaInput { lat: None, lon: None, ..input() }).is_err());
+        assert!(validate_new(&MetaInput { lon: None, ..input() }).is_err());
+        assert!(validate_new(&MetaInput { lat: Some(91.0), ..input() }).is_err());
+        assert!(validate_new(&MetaInput { recorded_on: Some("2026-02-30".into()), ..input() }).is_err());
+        assert!(validate_new(&MetaInput { title: Some("  ".into()), ..input() }).is_err());
+    }
+
+    #[test]
+    fn dates() {
+        assert!(valid_date("2028-02-29"));
+        assert!(!valid_date("2026-02-29"));
+        assert!(!valid_date("2026-13-01"));
+        assert!(!valid_date("2026-1-01"));
+    }
+
+    #[test]
+    fn ids() {
+        let id = new_id("2026-12-15");
+        assert!(id.starts_with("20261215-"), "{id}");
+        assert!(is_id(&id));
+        assert!(!is_id("../../etc/passwd"));
+        assert!(is_upload_id("0f8fad5b-d9cb-469f-a165-70867728950e"));
+        assert!(!is_upload_id("0f8fad5b-d9cb-469f-a165-70867728950e/.."));
+        assert_eq!(safe_ext("ZOOM0001.WAV"), ".wav");
+        assert_eq!(safe_ext("a.tar.gz"), ".gz");
+        assert_eq!(safe_ext("noext"), "");
+        assert_eq!(safe_ext("x.wav;rm"), "");
+    }
+}

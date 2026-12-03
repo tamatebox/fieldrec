@@ -1,0 +1,628 @@
+//! 実際にサーバーを起動し、分割アップロード → マスタリング → 公開 → 編集 → 削除を通す。
+//! ffmpeg が無い環境では飛ばす。
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fieldrec::auth::{AccessVerifier, Verifier};
+use fieldrec::config::Settings;
+use fieldrec::mastering;
+use serde_json::{Value, json};
+
+fn have(cmd: &str) -> bool {
+    Command::new(cmd).arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+fn settings(dir: &Path, extra: &[(&str, &str)]) -> Settings {
+    let mut vars: Vec<(String, String)> =
+        vec![("FIELDREC_DATA_DIR".into(), dir.to_string_lossy().into_owned())];
+    vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    Settings::from_lookup(|k| vars.iter().find(|(name, _)| name == k).map(|(_, v)| v.clone()))
+}
+
+/// サーバーを別スレッドで起動し、待ち受けのアドレスを返す。
+fn serve(settings: Settings, verifier: Option<Arc<dyn Verifier>>) -> SocketAddr {
+    let (app, _worker) = fieldrec::build(settings, verifier).expect("build");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    rx.recv().unwrap()
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build())
+}
+
+/// コマンドを動かし、標準出力を返す。
+fn stdout_of(cmd: &str, args: &[&str]) -> String {
+    let out = Command::new(cmd).args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// 音声の中身（パケット）の MD5。入れ物のヘッダやタグは入らない
+fn audio_md5(path: &Path) -> String {
+    let p = path.to_str().unwrap();
+    stdout_of(
+        "ffmpeg",
+        &["-hide_banner", "-loglevel", "error", "-i", p, "-map", "0:a", "-c", "copy", "-f", "md5", "-"],
+    )
+}
+
+fn stream_count(path: &Path) -> usize {
+    let p = path.to_str().unwrap();
+    stdout_of("ffprobe", &["-v", "error", "-show_entries", "stream=index", "-of", "csv=p=0", p])
+        .lines()
+        .count()
+}
+
+fn ffmpeg(args: &[&str]) {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+struct Client {
+    base: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn json(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let url = self.url(path);
+        let res = match (method, body) {
+            ("GET", _) => self.agent.get(&url).call(),
+            ("DELETE", _) => self.agent.delete(&url).call(),
+            ("POST", Some(b)) => self.agent.post(&url).send_json(b),
+            ("POST", None) => self.agent.post(&url).send_empty(),
+            ("PATCH", Some(b)) => self.agent.patch(&url).send_json(b),
+            ("PUT", Some(b)) => self.agent.put(&url).send_json(b),
+            _ => unreachable!(),
+        };
+        let mut res = res.unwrap();
+        let status = res.status().as_u16();
+        let text = res.body_mut().read_to_string().unwrap_or_default();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    fn put(&self, uid: &str, offset: usize, bytes: &[u8]) -> (u16, Value) {
+        let url = self.url(&format!("/admin/api/uploads/{uid}?offset={offset}"));
+        let mut res = self.agent.put(&url).send(bytes).unwrap();
+        let status = res.status().as_u16();
+        (status, serde_json::from_str(&res.body_mut().read_to_string().unwrap()).unwrap())
+    }
+
+    /// 2 つに分けて送る。間違った offset には 409 と今の大きさが返ること、
+    /// GET で受け取り済みの大きさを聞けることも確かめる。
+    /// （409 のときサーバーは本体を読まずに返すので、大きな本体だと接続が切れることがある。
+    /// 画面は失敗したら GET で聞き直してから続ける）
+    fn upload(&self, uid: &str, path: &Path) {
+        let data = std::fs::read(path).unwrap();
+        let half = data.len() / 2;
+        assert_eq!(self.put(uid, 0, &data[..half]), (200, json!({"size": half})));
+        let (status, body) = self.put(uid, 0, b"x");
+        assert_eq!(status, 409);
+        assert_eq!(body["size"], half);
+        let (_, body) = self.json("GET", &format!("/admin/api/uploads/{uid}"), None);
+        assert_eq!(body["size"], half);
+        assert_eq!(self.put(uid, half, &data[half..]), (200, json!({"size": data.len()})));
+    }
+
+    fn wait_status(&self, id: &str, want: &str) -> Value {
+        let start = Instant::now();
+        loop {
+            let (_, list) = self.json("GET", "/admin/api/recordings", None);
+            let rec = list.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+            if rec["status"] == want {
+                return rec;
+            }
+            assert_ne!(rec["status"], "failed", "{rec}");
+            assert!(start.elapsed() < Duration::from_secs(90), "時間切れ: {rec}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn read_index(public: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(public.join("data/recordings.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn upload_master_publish_edit_delete() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1"), ("FIELDREC_SERVE_PUBLIC", "1")]);
+    let public = s.public_dir.clone();
+    let originals = s.originals_dir.clone();
+    let addr = serve(s, None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+
+    // 静かなピンクノイズ（自然の録音の代わり）と写真
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let wav = src.join("ZOOM0001.WAV");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=d=8:c=pink:a=0.08:r=48000",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s24le",
+        wav.to_str().unwrap(),
+    ]);
+    let jpg: PathBuf = src.join("p.jpg");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=red:s=64x48", "-frames:v", "1", jpg.to_str().unwrap()]);
+
+    let ids = [
+        "0f8fad5b-d9cb-469f-a165-70867728950e",
+        "1f8fad5b-d9cb-469f-a165-70867728950e",
+        "2f8fad5b-d9cb-469f-a165-70867728950e",
+        "3f8fad5b-d9cb-469f-a165-70867728950e",
+    ];
+    c.upload(ids[0], &wav);
+    for uid in &ids[1..] {
+        c.upload(uid, &jpg);
+    }
+
+    // 場所が無いと断る（アップロードは残る）
+    let mut body = json!({
+        "title": "夜明けの森", "genre": "nature", "recorded_on": "2026-12-15",
+        "details": {"sounds": ["鳥", "虫"]}, "tags": "dawn, 鳥",
+        "place": "Doi Suthep", "note": "1 行目\n2 行目",
+        "audio": {"upload": ids[0], "name": "ZOOM0001.WAV"},
+        "photos": [{
+            "original": {"upload": ids[1], "name": "IMG_0001.HEIC"},
+            "large": {"upload": ids[2]}, "small": {"upload": ids[3]}, "w": 64, "h": 48
+        }],
+    });
+    let (status, err) = c.json("POST", "/admin/api/recordings", Some(body.clone()));
+    assert_eq!(status, 400, "{err}");
+    body["lat"] = json!(18.8048);
+    body["lon"] = json!(98.9216);
+    let (status, created) = c.json("POST", "/admin/api/recordings", Some(body));
+    assert_eq!(status, 201, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("20261215-"));
+
+    let rec = c.wait_status(&id, "ready");
+    assert!(rec["gain_db"].as_f64().unwrap() > 5.0, "{rec}");
+    // 受領書：測った値と、作った MP3 を測った値
+    assert_eq!(rec["mastering"]["plan"]["target_lufs"], -20.0, "{rec}");
+    assert!(rec["mastering"]["output"]["tp"].as_f64().unwrap() <= mastering::PEAK_MAX_DBTP, "{rec}");
+    assert!((rec["duration"].as_f64().unwrap() - 8.0).abs() < 0.1, "{rec}");
+    assert_eq!(rec["preview_audio"], format!("preview/audio/{id}.mp3?v=0"));
+
+    // 公開の一覧と MP3。自然は -20 LUFS 前後、真のピークは -1.0 dBTP 以下
+    let index = read_index(&public);
+    let f = &index["features"][0];
+    assert_eq!(f["properties"]["id"], id.as_str());
+    assert_eq!(f["geometry"]["coordinates"], json!([98.9216, 18.8048]));
+    assert_eq!(f["properties"]["tags"], json!(["dawn", "鳥"]));
+    assert_eq!(f["properties"]["photos"][0]["thumb"], format!("photos/{id}-0-s.jpg"));
+    let mp3 = public.join(format!("audio/{id}.mp3"));
+    let loud = mastering::measure(&mp3, &[]).unwrap();
+    assert!((loud.i.unwrap() + 20.0).abs() < 1.5, "{loud:?}");
+    assert!(loud.tp.unwrap() <= mastering::PEAK_MAX_DBTP, "{loud:?}");
+    // 管理画面での試聴は、ブラウザにも Cloudflare にも残させない
+    let res = c.agent.get(c.url(&format!("/admin/preview/audio/{id}.mp3"))).call().unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.headers().get("cache-control").unwrap(), "private, no-store");
+    // ディレクトリへの転送はしない（前置きの /admin/preview が落ちた先へ飛ぶので）
+    assert_eq!(c.json("GET", "/admin/preview/audio", None).0, 404);
+    assert!(public.join(format!("photos/{id}-0.jpg")).exists());
+    // 原本はそのまま残り、メタデータの写しがある
+    assert_eq!(std::fs::read(originals.join(&id).join("audio.wav")).unwrap(), std::fs::read(&wav).unwrap());
+    assert!(originals.join(&id).join("photo-0.heic").exists());
+    assert!(originals.join(&id).join("meta.json").exists());
+    // 公開ページも出せる（開発用の設定）
+    let (status, _) = c.json("GET", "/", None);
+    assert_eq!(status, 200);
+
+    // 文字だけの編集はすぐ一覧に出る
+    let (status, _) =
+        c.json("PATCH", &format!("/admin/api/recordings/{id}"), Some(json!({"title": "朝の森"})));
+    assert_eq!(status, 200);
+    assert_eq!(read_index(&public)["features"][0]["properties"]["title"], "朝の森");
+
+    // ジャンルを変えるとマスタリングし直す（音楽・祭りは -16 LUFS 前後）。その間も前の MP3 で公開を続ける
+    let (status, _) = c.json(
+        "PATCH",
+        &format!("/admin/api/recordings/{id}"),
+        Some(json!({"genre": "music", "details": {"kind": ["祭り"]}})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(read_index(&public)["features"].as_array().unwrap().len(), 1);
+    let rec = c.wait_status(&id, "ready");
+    assert_eq!(
+        (&rec["rev"], &rec["preview_audio"]),
+        (&json!(1), &json!(format!("preview/audio/{id}.mp3?v=1")))
+    );
+    assert!(!public.join(format!("audio/{id}.mp3.tmp")).exists());
+    let loud = mastering::measure(&mp3, &[]).unwrap();
+    assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
+    assert_eq!(read_index(&public)["features"][0]["properties"]["details"], json!({"kind": ["祭り"]}));
+
+    // 消すと一覧と公開ファイルから外れ、原本は _deleted に移る
+    let (status, _) = c.json("DELETE", &format!("/admin/api/recordings/{id}"), None);
+    assert_eq!(status, 204);
+    assert_eq!(read_index(&public)["features"], json!([]));
+    assert!(!mp3.exists());
+    assert!(!originals.join(&id).exists());
+    assert_eq!(std::fs::read_dir(originals.join("_deleted")).unwrap().count(), 1);
+}
+
+/// 4 チャンネルの録音（レコーダーの内蔵マイク＋外部入力など）は、ステレオにまとめて公開する。
+#[test]
+fn mixes_more_than_two_channels_down_to_stereo() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]);
+    let public = s.public_dir.clone();
+    let addr = serve(s, None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    let wav = tmp.path().join("4ch.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=d=3:c=pink:a=0.1:r=48000",
+        "-af",
+        "aformat=channel_layouts=quad",
+        "-c:a",
+        "pcm_s24le",
+        wav.to_str().unwrap(),
+    ]);
+    assert_eq!(mastering::probe(&wav).unwrap().channels, 4);
+    let uid = "5f8fad5b-d9cb-469f-a165-70867728950e";
+    c.upload(uid, &wav);
+    let (status, created) = c.json(
+        "POST",
+        "/admin/api/recordings",
+        Some(json!({"title": "4ch", "genre": "music", "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
+                    "audio": {"upload": uid, "name": "4ch.wav"}})),
+    );
+    assert_eq!(status, 201, "{created}");
+    let id = created["id"].as_str().unwrap();
+    c.wait_status(id, "ready");
+    assert_eq!(mastering::probe(&public.join(format!("audio/{id}.mp3"))).unwrap().channels, 2);
+}
+
+fn create(c: &Client, uid: &str, path: &Path, genre: &str) -> String {
+    c.upload(uid, path);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let (status, created) = c.json(
+        "POST",
+        "/admin/api/recordings",
+        Some(json!({"title": name, "genre": genre, "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
+                    "audio": {"upload": uid, "name": name}})),
+    );
+    assert_eq!(status, 201, "{created}");
+    created["id"].as_str().unwrap().to_string()
+}
+
+/// 8kHz の受信の録音のように、サンプルの間に大きなピークが出る素材でも、MP3 の真のピークを上限の下に収める。
+/// （素材は決まった形の合成の音。前のコードは、48kHz にする前にサンプルのピークでリミットしていたので、
+/// この素材で 0 dBTP まで出ていた）
+#[test]
+fn keeps_the_true_peak_of_a_low_rate_recording() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]);
+    let public = s.public_dir.clone();
+    let addr = serve(s, None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    // 静かなノイズに、1 秒ごとに 50ms の 2kHz（標本が山の頂点から 45° ずれる）を重ねる
+    let wav = tmp.path().join("r8k.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=d=8:c=pink:a=0.02:r=8000",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.9*sin(2*PI*2000*t+PI/4)*lt(mod(t\\,1)\\,0.05):s=8000:d=8",
+        "-filter_complex",
+        "amix=inputs=2:normalize=0",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        wav.to_str().unwrap(),
+    ]);
+    let id = create(&c, "6f8fad5b-d9cb-469f-a165-70867728950e", &wav, "radio");
+    let rec = c.wait_status(&id, "ready");
+    let loud = mastering::measure(&public.join(format!("audio/{id}.mp3")), &[]).unwrap();
+    assert!(loud.tp.unwrap() <= mastering::PEAK_MAX_DBTP, "{loud:?} {rec}");
+    assert_eq!(rec["mastering"]["sample_rate"], 48000);
+    // ラジオでは操作音を探さない
+    assert_eq!(rec["mastering"]["suggestion"], Value::Null, "{rec}");
+}
+
+/// 頭と終わりの 20Hz 以下の大きな山（レコーダーを持つ・止めるときの接触）は、切る候補として出す。
+/// 自動では切らない。（素材は決まった形の合成の音）
+#[test]
+fn edge_rumble_becomes_a_trim_candidate() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let addr = serve(settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]), None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    // 40 秒のピンクノイズに、0.1〜0.4 秒と 38.5〜38.8 秒だけ 5Hz の大きな揺れを足す
+    let wav = tmp.path().join("edges.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=d=40:c=pink:a=0.03:r=48000",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.5*sin(2*PI*5*t)*(between(t\\,0.1\\,0.4)+between(t\\,38.5\\,38.8)):s=48000:d=40",
+        "-filter_complex",
+        "amix=inputs=2:normalize=0",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s24le",
+        wav.to_str().unwrap(),
+    ]);
+    let id = create(&c, "7f8fad5b-d9cb-469f-a165-70867728950e", &wav, "nature");
+    let rec = c.wait_status(&id, "ready");
+    let sug = &rec["mastering"]["suggestion"];
+    let start = sug["trim_start"].as_f64().unwrap();
+    let end = sug["trim_end"].as_f64().unwrap();
+    assert!((0.6..=1.0).contains(&start) && (1.3..=1.8).contains(&end), "{sug}");
+    assert_eq!(sug["likely"], true, "{sug}");
+    // 候補は出すだけで、切らない
+    assert_eq!(rec["mastering"]["plan"]["trim_start"], 0.0);
+    assert!((rec["duration"].as_f64().unwrap() - 40.0).abs() < 0.1, "{rec}");
+}
+
+/// マスタリングの上書き（rev が古ければ断る）、自分のマスター、原本のダウンロード。
+#[test]
+fn plan_own_master_and_downloads() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]);
+    let public = s.public_dir.clone();
+    let originals = s.originals_dir.clone();
+    let addr = serve(s, None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    let wav = tmp.path().join("ZOOM0002.WAV");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=d=8:c=pink:a=0.08:r=48000",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s24le",
+        wav.to_str().unwrap(),
+    ]);
+    let id = create(&c, "8f8fad5b-d9cb-469f-a165-70867728950e", &wav, "nature");
+    c.wait_status(&id, "ready");
+    let mp3 = public.join(format!("audio/{id}.mp3"));
+    let folder = originals.join(&id);
+    let plan_url = format!("/admin/api/recordings/{id}/plan");
+
+    // 頭と終わりを 1 秒ずつ切る。rev 0 の画面から保存して rev 1 になる
+    let (status, view) =
+        c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": {"trim_start": 1, "trim_end": 1}})));
+    assert_eq!(status, 200, "{view}");
+    assert_eq!((&view["rev"], &view["plan"]), (&json!(1), &json!({"trim_start": 1.0, "trim_end": 1.0})));
+    let rec = c.wait_status(&id, "ready");
+    assert!((rec["duration"].as_f64().unwrap() - 6.0).abs() < 0.1, "{rec}");
+    assert_eq!(rec["mastering"]["plan"]["trim_start"], 1.0);
+    // 古い rev の画面からは保存できない。範囲外や、長すぎる切り方、まだ無いマスターも断る
+    assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": {}}))).0, 409);
+    assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"target_lufs": -5}}))).0, 400);
+    assert_eq!(
+        c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"trim_start": 4, "trim_end": 4}}))).0,
+        400
+    );
+    assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"use_master": true}}))).0, 400);
+    assert_eq!(c.json("GET", "/admin/api/recordings", None).1[0]["rev"], 1);
+
+    // 自分のマスター（ジャケットの絵が入った MP3）。音声をそのまま写し、絵は入れない
+    let jpg = tmp.path().join("cover.jpg");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=blue:s=64x64", "-frames:v", "1", jpg.to_str().unwrap()]);
+    let mine = tmp.path().join("mine.mp3");
+    ffmpeg(&[
+        "-i",
+        wav.to_str().unwrap(),
+        "-i",
+        jpg.to_str().unwrap(),
+        "-map",
+        "0:a",
+        "-map",
+        "1:v",
+        "-c:a",
+        "libmp3lame",
+        "-q:a",
+        "2",
+        "-c:v",
+        "mjpeg",
+        "-disposition:v",
+        "attached_pic",
+        mine.to_str().unwrap(),
+    ]);
+    assert_eq!(stream_count(&mine), 2);
+    c.upload("9f8fad5b-d9cb-469f-a165-70867728950e", &mine);
+    let (status, view) = c.json(
+        "POST",
+        &format!("/admin/api/recordings/{id}/masters"),
+        Some(json!({"upload": "9f8fad5b-d9cb-469f-a165-70867728950e", "name": "mine.mp3"})),
+    );
+    assert_eq!(status, 201, "{view}");
+    assert_eq!(view["masters"][0]["file"], "master-1.mp3");
+    assert_eq!(view["plan"]["use_master"], true);
+    let rec = c.wait_status(&id, "ready");
+    assert_eq!(
+        (&rec["mastering"]["source"], &rec["mastering"]["copied"]),
+        (&json!("master"), &json!(true)),
+        "{rec}"
+    );
+    assert_eq!(stream_count(&mp3), 1);
+    assert_eq!(audio_md5(&mp3), audio_md5(&mine));
+
+    // もう 1 つ上げると master-2 になり、前のマスターも原本もそのまま残る
+    c.upload("af8fad5b-d9cb-469f-a165-70867728950e", &wav);
+    let (status, _) = c.json(
+        "POST",
+        &format!("/admin/api/recordings/{id}/masters"),
+        Some(json!({"upload": "af8fad5b-d9cb-469f-a165-70867728950e", "name": "mine2.wav"})),
+    );
+    assert_eq!(status, 201);
+    let rec = c.wait_status(&id, "ready");
+    assert_eq!(
+        (&rec["mastering"]["master"], &rec["mastering"]["copied"]),
+        (&json!("master-2.wav"), &json!(false))
+    );
+    assert_eq!(std::fs::read(folder.join("master-1.mp3")).unwrap(), std::fs::read(&mine).unwrap());
+    assert_eq!(std::fs::read(folder.join("master-2.wav")).unwrap(), std::fs::read(&wav).unwrap());
+    assert_eq!(std::fs::read(folder.join("audio.wav")).unwrap(), std::fs::read(&wav).unwrap());
+    let meta: Value = serde_json::from_slice(&std::fs::read(folder.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["masters"].as_array().unwrap().len(), 2);
+
+    // 原本のダウンロード：同じバイト、保存させる、残させない、途中から取れる
+    let url = c.url(&format!("/admin/originals/{id}/audio.wav"));
+    let mut res = c.agent.get(&url).call().unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.headers().get("cache-control").unwrap(), "private, no-store");
+    assert_eq!(res.headers().get("content-disposition").unwrap(), "attachment");
+    let body = res.body_mut().with_config().limit(64 << 20).read_to_vec().unwrap();
+    assert_eq!(body, std::fs::read(&wav).unwrap());
+    let mut res = c.agent.get(&url).header("range", "bytes=10-19").call().unwrap();
+    assert_eq!(res.status().as_u16(), 206);
+    assert_eq!(res.body_mut().read_to_vec().unwrap(), std::fs::read(&wav).unwrap()[10..20].to_vec());
+    // 原本のフォルダの外（DB）には出られない
+    assert_eq!(c.json("GET", "/admin/originals/%2e%2e/fieldrec.sqlite3", None).0, 404);
+
+    // 自動に戻す
+    let rev = rec["rev"].as_i64().unwrap();
+    assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": rev, "plan": {}}))).0, 200);
+    let rec = c.wait_status(&id, "ready");
+    assert_eq!(rec["mastering"]["source"], "original", "{rec}");
+}
+
+#[test]
+fn rejects_files_that_are_not_audio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let addr = serve(settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]), None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    let uid = "4f8fad5b-d9cb-469f-a165-70867728950e";
+    assert_eq!(c.put(uid, 0, b"not audio at all").0, 200);
+    let (status, err) = c.json(
+        "POST",
+        "/admin/api/recordings",
+        Some(json!({"title": "x", "genre": "radio", "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
+                    "audio": {"upload": uid, "name": "x.wav"}})),
+    );
+    assert_eq!(status, 400, "{err}");
+    // FIELDREC_SERVE_PUBLIC が無ければ、公開ディレクトリは出さない
+    assert_eq!(c.json("GET", "/", None).0, 404);
+    // UUID でない ID は受けない
+    assert_eq!(c.put("not-a-uuid", 0, b"x").0, 400);
+}
+
+/// openssl で RSA の鍵を作る（PKCS#1 の DER）。
+fn rsa_key(dir: &Path) -> Option<Vec<u8>> {
+    let pem = dir.join("k.pem");
+    let der = dir.join("k.der");
+    let ok = Command::new("openssl")
+        .args(["genrsa", "-traditional", "-out"])
+        .arg(&pem)
+        .arg("2048")
+        .output()
+        .ok()?;
+    if !ok.status.success() {
+        return None;
+    }
+    let ok = Command::new("openssl")
+        .args(["rsa", "-traditional", "-outform", "DER", "-in"])
+        .arg(&pem)
+        .arg("-out")
+        .arg(&der)
+        .output()
+        .ok()?;
+    ok.status.success().then(|| std::fs::read(der).ok()).flatten()
+}
+
+#[test]
+fn admin_requires_a_valid_access_token() {
+    use jsonwebtoken::jwk::{Jwk, JwkSet};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+
+    // 認証の設定が無ければ管理画面を開かない
+    let tmp = tempfile::tempdir().unwrap();
+    let addr = serve(settings(&tmp.path().join("a"), &[]), None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    assert_eq!(c.json("GET", "/admin/api/genres", None).0, 503);
+    assert_eq!(c.json("GET", "/admin/preview/data/recordings.json", None).0, 503);
+    assert_eq!(c.json("GET", "/admin/originals/20261215-aaaaaa/audio.wav", None).0, 503);
+    // 見張り用の /healthz だけは認証なしで答える
+    assert_eq!(c.json("GET", "/healthz", None).0, 200);
+
+    let Some(der) = rsa_key(tmp.path()) else {
+        eprintln!("openssl が無いので JWT の確認は飛ばす");
+        return;
+    };
+    let key = EncodingKey::from_rsa_der(&der);
+    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::RS256).unwrap();
+    jwk.common.key_id = Some("k1".into());
+    let issuer = "https://example.cloudflareaccess.com";
+    let verifier = AccessVerifier::with_keys(issuer, "aud-1", JwkSet { keys: vec![jwk] });
+    let addr = serve(settings(&tmp.path().join("b"), &[]), Some(Arc::new(verifier)));
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+
+    let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
+    let token = |aud: &str| {
+        let mut h = Header::new(Algorithm::RS256);
+        h.kid = Some("k1".into());
+        let claims = json!({"aud": [aud], "iss": issuer, "exp": exp, "email": "me@example.com"});
+        encode(&h, &claims, &key).unwrap()
+    };
+    let get = |name: &str, value: &str| {
+        c.agent.get(c.url("/admin/api/genres")).header(name, value).call().unwrap().status().as_u16()
+    };
+    assert_eq!(c.json("GET", "/admin/api/genres", None).0, 401);
+    assert_eq!(c.json("GET", "/admin/originals/20261215-aaaaaa/audio.wav", None).0, 401);
+    assert_eq!(get("cf-access-jwt-assertion", &token("aud-1")), 200);
+    assert_eq!(get("cookie", &format!("a=b; CF_Authorization={}", token("aud-1"))), 200);
+    assert_eq!(get("cf-access-jwt-assertion", &token("other-app")), 403);
+    assert_eq!(get("cf-access-jwt-assertion", "garbage"), 403);
+}
