@@ -381,6 +381,7 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
         masters: vec![],
         rev: 0,
         published_rev: None,
+        en: meta.en,
     };
     db::insert(&mut conn, &rec, &pics).map_err(internal)?;
     records::write_meta_json(&folder, &rec, &pics).map_err(internal)?;
@@ -412,10 +413,12 @@ async fn create_recording(State(st): State<AppState>, body: axum::body::Bytes) -
 /// recommended は保存した分類と種類から決めたおすすめの型（plan.profile が無ければ、これで作る）。
 /// suggestion は原本の測定から出した、頭と終わりを切る候補。使う型が操作音を探すときだけ出し、
 /// 画面は「編集」の切る長さの欄に入れておく（保存するまでは使わない）。
+/// en は英語のページに出す文（records::validate_en）。
 fn admin_view(rec: &Recording, pics: &[Photo]) -> Value {
     json!({
         "id": rec.id, "title": rec.title, "sources": rec.sources, "details": rec.details,
         "tags": rec.tags, "note": rec.note, "lat": rec.lat, "lon": rec.lon, "place": rec.place,
+        "en": rec.en,
         // waiting は音声か位置がまだ無い（original と lat が null かで、どちらかが分かる）
         "recorded_on": rec.recorded_on, "status": rec.status, "error": rec.error,
         "duration": rec.duration, "audio_name": rec.audio_name,

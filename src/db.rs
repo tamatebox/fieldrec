@@ -46,7 +46,9 @@ CREATE TABLE IF NOT EXISTS recordings (
     -- やり直しの世代
     rev           INTEGER NOT NULL DEFAULT 0,
     -- 公開中の MP3 を作った rev。NULL ならまだ公開していない
-    published_rev INTEGER
+    published_rev INTEGER,
+    -- 英語のページに出す文（records::validate_en。キーは title・place・note と言葉の項目）
+    en            TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS photos (
     recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
@@ -94,6 +96,8 @@ pub struct Recording {
     pub masters: Vec<MasterFile>,
     pub rev: i64,
     pub published_rev: Option<i64>,
+    /// 英語のページに出す文（無い項目は日本語のまま出す）
+    pub en: Map<String, Value>,
 }
 
 impl Recording {
@@ -137,6 +141,9 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// 使っている DB がまだ無かったので、移す手順は持たない
 const COLUMNS: &[&str] = &["sources", "analysis", "plan", "masters", "rev", "published_rev"];
 
+/// 使い始めた後に足した列。無ければ既定の値で足す（ほかの列と値には触らない）
+const ADDED: &[(&str, &str)] = &[("en", "TEXT NOT NULL DEFAULT '{}'")];
+
 pub fn init(path: &Path) -> std::result::Result<(), String> {
     let conn = open(path).map_err(|e| e.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
@@ -152,6 +159,12 @@ pub fn init(path: &Path) -> std::result::Result<(), String> {
             "{} は前の形の DB です。読み替えられないので、別の場所で始めてください",
             path.display()
         ));
+    }
+    for (name, decl) in ADDED {
+        if !has(name) {
+            conn.execute_batch(&format!("ALTER TABLE recordings ADD COLUMN {name} {decl}"))
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -187,6 +200,7 @@ fn recording(row: &Row) -> Result<Recording> {
         masters: json_col(row, "masters")?,
         rev: row.get("rev")?,
         published_rev: row.get("published_rev")?,
+        en: json_col(row, "en")?,
     })
 }
 
@@ -237,8 +251,8 @@ pub fn insert(conn: &mut Connection, rec: &Recording, pics: &[Photo]) -> Result<
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO recordings (id, title, sources, details, tags, note, lat, lon, place, recorded_on,
-            audio_file, audio_name, duration, mastering, status, error, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            audio_file, audio_name, duration, mastering, status, error, created_at, updated_at, en)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             rec.id,
             rec.title,
@@ -257,7 +271,8 @@ pub fn insert(conn: &mut Connection, rec: &Recording, pics: &[Photo]) -> Result<
             rec.status,
             rec.error,
             rec.created_at,
-            rec.updated_at
+            rec.updated_at,
+            to_json(&rec.en)
         ],
     )?;
     for p in pics {
@@ -280,7 +295,7 @@ pub fn insert_photo(conn: &Connection, id: &str, p: &Photo) -> Result<()> {
 pub fn save_meta(conn: &Connection, rec: &Recording, remaster: bool) -> Result<()> {
     conn.execute(
         "UPDATE recordings SET title = ?2, sources = ?3, details = ?4, tags = ?5, note = ?6, lat = ?7,
-            lon = ?8, place = ?9, recorded_on = ?10,
+            lon = ?8, place = ?9, recorded_on = ?10, en = ?15,
             status = CASE WHEN ?11 AND status != ?14 THEN ?12 ELSE status END,
             error = CASE WHEN ?11 AND status != ?14 THEN '' ELSE error END,
             rev = CASE WHEN ?11 AND status != ?14 THEN rev + 1 ELSE rev END,
@@ -300,7 +315,8 @@ pub fn save_meta(conn: &Connection, rec: &Recording, remaster: bool) -> Result<(
             remaster,
             PROCESSING,
             now(),
-            WAITING
+            WAITING,
+            to_json(&rec.en)
         ],
     )?;
     Ok(())
@@ -431,6 +447,7 @@ pub(crate) mod tests {
             masters: vec![],
             rev: 0,
             published_rev: None,
+            en: Map::new(),
         };
         insert(&mut conn, &rec, &[]).unwrap();
         (dir, conn, rec)
@@ -444,9 +461,11 @@ pub(crate) mod tests {
         assert!(set_ready(&conn, &rec.id, 0, 8.0, &json!({})).unwrap());
         rec = read_while_processing;
         rec.title = "直した".into();
+        rec.en.insert("title".into(), json!("Fixed"));
         save_meta(&conn, &rec, false).unwrap();
         let now = get(&conn, &rec.id).unwrap().unwrap();
         assert_eq!((now.title.as_str(), now.status.as_str(), now.rev), ("直した", READY, 0));
+        assert_eq!(Value::Object(now.en), json!({"title": "Fixed"}));
         // 使う型が変わるときだけ処理中に戻し、rev を上げる
         rec.sources = vec!["radio".into()];
         save_meta(&conn, &rec, true).unwrap();
@@ -592,5 +611,18 @@ pub(crate) mod tests {
         let path = dir.path().join("new.sqlite3");
         init(&path).unwrap();
         init(&path).unwrap();
+    }
+
+    #[test]
+    fn a_column_added_later_is_added_to_an_existing_database() {
+        let (dir, mut conn, rec) = setup();
+        // 英語の列を足す前の DB（ほかの列は今の形）
+        conn.execute_batch("ALTER TABLE recordings DROP COLUMN en").unwrap();
+        drop(conn);
+        let path = dir.path().join("t.sqlite3");
+        init(&path).unwrap();
+        conn = open(&path).unwrap();
+        let now = get(&conn, &rec.id).unwrap().unwrap();
+        assert_eq!((now.title, now.en), (rec.title, Map::new()));
     }
 }

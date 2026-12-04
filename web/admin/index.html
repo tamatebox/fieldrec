@@ -56,6 +56,25 @@
     </div>
     <label>メモ <textarea name="note" rows="3" maxlength="4000"></textarea></label>
 
+    <details id="english" class="english">
+      <summary>英語 <span id="en-state" class="en-state"></span></summary>
+      <div class="english-body">
+        <p class="hint">英語のページ（/en/）に出す文。空の欄は、英語のページでも日本語のまま出す。分類と選択肢は英語の名前があるので入れなくてよい。タグは訳さない</p>
+        <div class="row">
+          <button type="button" id="en-copy">英訳を頼む文をコピー</button>
+          <span class="hint">Claude などに貼り、返ってきた JSON を下に貼る</span>
+        </div>
+        <textarea id="en-prompt" rows="8" readonly hidden></textarea>
+        <label>英訳を貼る <textarea id="en-paste" rows="3" autocomplete="off"
+          placeholder="返ってきた JSON をここに貼ると、下の英語の欄に入る（保存するまでは使わない）"></textarea></label>
+        <p id="en-result" class="hint" role="status"></p>
+        <label>タイトル（英語） <input name="title_en" maxlength="360" autocomplete="off" lang="en"></label>
+        <label>場所の名前（英語） <input name="place_en" maxlength="360" autocomplete="off" lang="en"></label>
+        <label>メモ（英語） <textarea name="note_en" rows="3" maxlength="12000" lang="en"></textarea></label>
+        <div id="en-fields" class="en-fields"></div>
+      </div>
+    </details>
+
     <div id="files">
       <p id="files-hint" class="hint">音声と写真は、どちらか一方だけでも登録できる（もう一方は「編集」で足す）。音声と位置がそろうと、マスタリングして公開する</p>
       <label id="audio-field">音声ファイル（ファイル名の頭の日付を録音日に入れる） <input type="file" name="audio" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
@@ -124,9 +143,12 @@
   <section id="view-published" hidden>
     <h2>公開中</h2>
     <div class="filters">
-      <input type="search" id="search" placeholder="タイトル・場所・タグ・メモ・ファイル名で探す" autocomplete="off">
+      <input type="search" id="search" placeholder="タイトル・場所・タグ・メモ・ファイル名で探す（英語も）" autocomplete="off">
       <div id="source-filter" class="chips"></div>
-      <label class="radio"><input type="checkbox" id="no-photo"> 写真なしだけ</label>
+      <div class="row">
+        <label class="radio"><input type="checkbox" id="no-photo"> 写真なしだけ</label>
+        <label class="radio"><input type="checkbox" id="no-en"> 英語なしだけ</label>
+      </div>
     </div>
     <p id="published-count" class="hint"></p>
     <ul id="published-list" class="list"></ul>

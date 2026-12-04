@@ -24,6 +24,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
   margin: 0; font-size: 17px; letter-spacing: .02em; padding: 6px 12px;
   background: var(--panel); border-radius: 999px; box-shadow: 0 1px 4px rgba(0, 0, 0, .12);
 }
+/* 言葉を替えるリンク（日本語 ⇄ English） */
+.lang {
+  padding: 6px 12px; background: var(--panel); border-radius: 999px; font-size: 13px; color: var(--fg);
+  text-decoration: none; box-shadow: 0 1px 4px rgba(0, 0, 0, .12);
+}
 #filters { display: flex; gap: 6px; flex-wrap: wrap; }
 .filter {
   display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 0;

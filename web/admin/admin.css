@@ -116,6 +116,8 @@ progress { width: 100%; }
 .filters { display: grid; gap: 8px; margin-bottom: 8px; }
 .filters .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .filters .chip { font-size: 13px; padding: 4px 10px; }
+.filters .row { gap: 16px; }
+.filters .row > label { flex: none; }
 .choices { display: grid; gap: 4px; }
 .radio { display: flex; gap: 6px; align-items: center; font-size: 14px; color: var(--fg); }
 .radio input { width: auto; margin: 0; }
@@ -148,3 +150,13 @@ progress { width: 100%; }
 .suggest li { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 14px; }
 .suggest li.on, .suggest li:hover { background: var(--bg); }
 .suggest .n { color: var(--muted); font-size: 12px; }
+
+/* 英語：たたんだ欄と、英語の足りない録音の印 */
+.english { padding: 10px 12px; background: var(--bg); border-radius: 8px; }
+.english > summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.english-body { display: grid; gap: 10px; margin-top: 10px; }
+.en-fields { display: grid; gap: 10px; }
+.en-state, .badge { font-size: 12px; font-weight: 600; color: #9a6700; }
+.en-state.done { color: #1a7f37; }
+.badge { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px; background: #fff8c5; vertical-align: 1px; }
+#en-result.error { color: var(--danger); }

@@ -30,6 +30,8 @@ pub struct MetaInput {
     pub recorded_on: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    /// 英語のページに出す文（validate_en）。編集では渡すと全部を置き換える
+    pub en: Option<Value>,
 }
 
 /// 検査済みのメタデータ。
@@ -45,6 +47,7 @@ pub struct Meta {
     /// 位置（後から足してもよい）
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    pub en: Map<String, Value>,
 }
 
 fn text(value: Option<&str>, limit: usize, label: &str, required: bool) -> Result<String, String> {
@@ -101,6 +104,53 @@ pub fn normalize_tags(value: Option<&Value>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// 英語の長さの上限は、日本語の上限のこの倍（英訳は日本語より文字が 2〜3 倍多くなる）。
+/// 管理画面の英語の欄の maxlength も同じ値にする
+pub const EN_FACTOR: usize = 3;
+
+/// 英語を入れられる項目：タイトル・場所の名前・メモと、分類の並び（検査済み）に出す言葉の項目。
+/// （キー, 長さの上限, 名前）
+fn english_items(sources: &[String]) -> Vec<(&'static str, usize, &'static str)> {
+    let mut out = vec![
+        ("title", TITLE_MAX * EN_FACTOR, "タイトル"),
+        ("place", PLACE_MAX * EN_FACTOR, "場所の名前"),
+        ("note", NOTE_MAX * EN_FACTOR, "メモ"),
+    ];
+    out.extend(sources::translated_for(sources).map(|f| (f.key, sources::TEXT_MAX * EN_FACTOR, f.label)));
+    out
+}
+
+/// 英語の文の検査。英語を入れられる項目だけを残し（ほかのキーは捨てる）、前後の空白を除いて空は外す。
+/// 英語の無い項目は、英語のページでも日本語のまま出す。
+pub fn validate_en(sources: &[String], value: Option<&Value>) -> Result<Map<String, Value>, String> {
+    let empty = Map::new();
+    let input = match value {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err("英語はオブジェクトで渡してください".into()),
+    };
+    let mut out = Map::new();
+    for (key, limit, label) in english_items(sources) {
+        match input.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                let t = text(Some(s.as_str()), limit, &format!("英語の{label}"), false)?;
+                if !t.is_empty() {
+                    out.insert(key.into(), json!(t));
+                }
+            }
+            Some(_) => return Err(format!("英語の{label}は文字で渡してください")),
+        }
+    }
+    Ok(out)
+}
+
+/// 分類を変えたときに、もう出さない項目の英語を外す（タイトル・場所の名前・メモは残る）。
+pub fn prune_en(sources: &[String], en: &Map<String, Value>) -> Map<String, Value> {
+    let keep: Vec<&str> = english_items(sources).into_iter().map(|(k, _, _)| k).collect();
+    en.iter().filter(|(k, _)| keep.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// YYYY-MM-DD で、実在する日付か。
 pub fn valid_date(s: &str) -> bool {
     let b = s.as_bytes();
@@ -149,6 +199,7 @@ pub fn validate_new(input: &MetaInput) -> Result<Meta, String> {
     Ok(Meta {
         title: text(input.title.as_deref(), TITLE_MAX, "タイトル", true)?,
         details: sources::validate_details(&sources, input.details.as_ref())?,
+        en: validate_en(&sources, input.en.as_ref())?,
         sources,
         tags: normalize_tags(input.tags.as_ref())?,
         note: text(input.note.as_deref(), NOTE_MAX, "メモ", false)?,
@@ -174,11 +225,15 @@ pub fn apply_patch(rec: &mut Recording, input: &MetaInput) -> Result<bool, Strin
     let before = profile_of(rec);
     if let Some(s) = &input.sources {
         rec.sources = sources::validate_sources(s)?;
-        // もう出さない項目の値は外す（渡されれば、下で置き換わる）
+        // もう出さない項目の値と英語は外す（渡されれば、下で置き換わる）
         rec.details = sources::prune_details(&rec.sources, &rec.details);
+        rec.en = prune_en(&rec.sources, &rec.en);
     }
     if input.details.is_some() {
         rec.details = sources::validate_details(&rec.sources, input.details.as_ref())?;
+    }
+    if input.en.is_some() {
+        rec.en = validate_en(&rec.sources, input.en.as_ref())?;
     }
     if input.title.is_some() {
         rec.title = text(input.title.as_deref(), TITLE_MAX, "タイトル", true)?;
@@ -246,6 +301,7 @@ pub fn write_meta_json(folder: &Path, rec: &Recording, pics: &[Photo]) -> std::i
     let data = json!({
         "id": rec.id, "title": rec.title, "sources": rec.sources, "details": rec.details,
         "tags": rec.tags, "note": rec.note, "lat": rec.lat, "lon": rec.lon, "place": rec.place,
+        "en": rec.en,
         "recorded_on": rec.recorded_on, "audio_file": rec.audio_file, "audio_name": rec.audio_name,
         "created_at": rec.created_at,
         // 仕上げ版（master-<n>.<拡張子>）と、マスタリングの上書き（use_master なら最後の仕上げ版を公開）
@@ -289,7 +345,7 @@ mod tests {
     fn saved() -> Recording {
         let m = validate_new(&input()).unwrap();
         let (_dir, _conn, mut rec) = crate::db::tests::setup();
-        (rec.title, rec.sources, rec.details) = (m.title, m.sources, m.details);
+        (rec.title, rec.sources, rec.details, rec.en) = (m.title, m.sources, m.details, m.en);
         rec
     }
 
@@ -314,6 +370,51 @@ mod tests {
         assert!(!apply_patch(&mut rec, &patch(json!({"sources": ["radio"]}))).unwrap());
         assert!(apply_patch(&mut rec, &patch(json!({"sources": []}))).is_err());
         assert!(apply_patch(&mut rec, &patch(json!({"details": {"band": "UHF"}}))).is_err());
+    }
+
+    #[test]
+    fn english_is_kept_only_for_items_that_take_it() {
+        let en = json!({
+            "title": " Dawn in the forest ", "place": "", "note": null, "species": "Narcissus flycatcher",
+            "frequency": "9410 kHz", "kind": "Festival", "unknown": "x",
+        });
+        let m = validate_new(&MetaInput { en: Some(en), ..input() }).unwrap();
+        // 前後の空白を除き、空と、英語を入れない項目（周波数・選択肢）と知らないキーは捨てる
+        assert_eq!(
+            Value::Object(m.en),
+            json!({"title": "Dawn in the forest", "species": "Narcissus flycatcher"})
+        );
+        // 長さの上限は日本語の 3 倍（英訳は文字が多くなる）
+        assert!(validate_new(&MetaInput { en: Some(json!({"title": "x".repeat(360)})), ..input() }).is_ok());
+        assert!(validate_new(&MetaInput { en: Some(json!({"title": "x".repeat(361)})), ..input() }).is_err());
+        assert!(validate_new(&MetaInput { en: Some(json!({"species": 1})), ..input() }).is_err());
+        assert!(validate_new(&MetaInput { en: Some(json!(["Dawn"])), ..input() }).is_err());
+        let err =
+            validate_new(&MetaInput { en: Some(json!({"note": "x".repeat(12001)})), ..input() }).unwrap_err();
+        assert!(err.contains("英語のメモ"), "{err}");
+    }
+
+    #[test]
+    fn english_follows_the_sources_and_is_replaced_by_an_edit() {
+        let mut rec = saved();
+        rec.en =
+            validate_en(&rec.sources, Some(&json!({"title": "Dawn", "species": "Narcissus flycatcher"})))
+                .unwrap();
+        // 英語を渡さない編集では変わらない
+        apply_patch(&mut rec, &patch(json!({"title": "朝"}))).unwrap();
+        assert_eq!(
+            Value::Object(rec.en.clone()),
+            json!({"title": "Dawn", "species": "Narcissus flycatcher"})
+        );
+        // 生きものを外すと、生き物の名前の英語も外れる（タイトルは残る）
+        apply_patch(&mut rec, &patch(json!({"sources": ["radio"]}))).unwrap();
+        assert_eq!(Value::Object(rec.en.clone()), json!({"title": "Dawn"}));
+        // 渡すと全部を置き換える。分類と一緒に渡せば、新しい分類の項目で見る
+        let p = patch(json!({"sources": ["radio"], "en": {"station": "Radio Thailand", "species": "x"}}));
+        apply_patch(&mut rec, &p).unwrap();
+        assert_eq!(Value::Object(rec.en.clone()), json!({"station": "Radio Thailand"}));
+        apply_patch(&mut rec, &patch(json!({"en": {}}))).unwrap();
+        assert!(rec.en.is_empty());
     }
 
     #[test]

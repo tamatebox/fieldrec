@@ -2,9 +2,28 @@
 // fieldrec の公開ページ。静的ファイル（data/*.json・MP3・写真）だけで動く。
 // 地球儀を回して探し、点を押すと写真と音が出る。一覧は開いたときだけ出す。
 // 地図を描くのは見る人のブラウザ（MapLibre GL）。タイルは OpenFreeMap から直接読む。
+// 英語のページ（en/index.html、<html lang="en">）も、この JS が言葉だけを替えて動かす。
 
 const STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const LIST_ALL_BELOW_ZOOM = 2.5; // これより引いているときは、全件を一覧に出す
+const EN = document.documentElement.lang === 'en';
+// data・MP3・写真は、この JS の置き場所（公開ディレクトリの一番上）から読む。英語のページは 1 つ下にある
+const ROOT = new URL('.', document.currentScript.src);
+const at = (rel) => new URL(rel, ROOT).href;
+
+const T = EN ? {
+  all: 'All', clearTag: 'Clear the tag filter', list: 'List', listN: (n) => `List (${n})`,
+  none: 'No recordings yet', count: (n) => `${n} recording${n === 1 ? '' : 's'}`,
+  emptyHere: 'No recordings in this area', photo: 'Show this photo', toList: '← List', toMap: '← Map',
+  edit: 'Edit', failed: (m) => `Could not load (${m})`, sep: ', ',
+} : {
+  all: 'すべて', clearTag: 'タグの絞り込みを外す', list: '一覧', listN: (n) => `一覧（${n} 件）`,
+  none: 'まだ録音がありません', count: (n) => `${n} 件の録音`,
+  emptyHere: 'この範囲に録音はありません', photo: '写真を切り替える', toList: '← 一覧へ', toMap: '← 地図へ',
+  edit: '編集', failed: (m) => `読み込めませんでした（${m}）`, sep: '、',
+};
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+  'October', 'November', 'December'];
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -42,6 +61,23 @@ let lastListKey = '';
 // 音の分類。録音には主な音（先頭）と、ほかに聞こえる音が付いている。点の色は主な音で決まる
 const sourceOf = (key) => defs.sources[key] || { label: key, color: '#888', fields: [] };
 const mainOf = (r) => sourceOf(r.sources[0]);
+// 分類・項目の名前（英語のページは英語の名前）
+const nameOf = (o) => (EN && o.label_en) || o.label;
+// 選択肢の値（保存するのは日本語）を、英語のページでは英語の名前にする
+const optionName = (f, v) => (EN && f.options_en?.[f.options.indexOf(v)]) || v;
+
+// 録音の文。英語のページでは英語を出し、英語が無ければ日本語のまま lang="ja" を付けて出す
+// （読み上げと、漢字の字形のため）。日本語のページは日本語だけ
+// 訳さないタグも、英語のページでは日本語の文字を含むものに lang="ja" を付ける
+const KANA_KANJI = /[\u3040-\u30ff\u3400-\u9fff]/;
+const tagLang = (t) => (EN && KANA_KANJI.test(t) ? 'ja' : null);
+
+function words(r, key, ja) {
+  if (!EN) return ja;
+  const en = r.en?.[key];
+  if (en) return en;
+  return ja ? el('span', { lang: 'ja' }, ja) : ja;
+}
 
 function fmtDuration(sec) {
   const s = Math.round(sec);
@@ -53,7 +89,7 @@ function fmtDuration(sec) {
 
 function fmtDate(d) {
   const [y, m, day] = d.split('-');
-  return `${y}年${Number(m)}月${Number(day)}日`;
+  return EN ? `${Number(day)} ${MONTHS[Number(m) - 1]} ${y}` : `${y}年${Number(m)}月${Number(day)}日`;
 }
 
 // 分類の絞り込みは、主な音でもほかに聞こえる音でも、どれかに当たれば出す
@@ -128,12 +164,13 @@ function stopSpin() {
   spinning = false;
 }
 
-// 地名は日本語の名前があればそれを、無ければ元の表示（ラテン文字と現地の文字）を出す
-function japaneseLabels() {
+// 地名はページの言葉（日本語か英語）の名前があればそれを、無ければ元の表示（ラテン文字と現地の文字）を出す
+function localLabels() {
+  const name = EN ? 'name:en' : 'name:ja';
   for (const layer of map.getStyle().layers) {
     const field = layer.layout?.['text-field'];
     if (field && JSON.stringify(field).includes('"name')) {
-      map.setLayoutProperty(layer.id, 'text-field', ['coalesce', ['get', 'name:ja'], field]);
+      map.setLayoutProperty(layer.id, 'text-field', ['coalesce', ['get', name], field]);
     }
   }
 }
@@ -143,11 +180,12 @@ function showPeek(e) {
   const r = byId.get(f.properties.id);
   if (!r) return;
   const g = mainOf(r);
+  const place = words(r, 'place', r.place);
   peek.setLngLat(f.geometry.coordinates).setDOMContent(el('div', { class: 'peek-body' },
     r.photos[0] ? el('img', { src: r.photos[0].thumb, alt: '' }) : null,
-    el('strong', {}, r.title),
-    el('span', { class: 'card-meta' }, el('span', { class: 'dot', style: `--c:${g.color}` }), g.label,
-      r.place ? ` · ${r.place}` : ''),
+    el('strong', {}, words(r, 'title', r.title)),
+    el('span', { class: 'card-meta' }, el('span', { class: 'dot', style: `--c:${g.color}` }), nameOf(g),
+      place ? [' · ', place] : ''),
   )).addTo(map);
 }
 
@@ -161,7 +199,7 @@ function initMap() {
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-left');
   map.on('style.load', () => {
     map.setProjection({ type: 'globe' });
-    japaneseLabels();
+    localLabels();
     addLayers();
   });
   map.on('load', () => {
@@ -203,10 +241,10 @@ function renderFilters() {
     'aria-pressed': sourceFilter === key ? 'true' : 'false',
     onclick: () => { sourceFilter = key; renderFilters(); update(); },
   }, color ? el('span', { class: 'dot' }) : null, label);
-  fill($('#filters'), 
-    btn('all', 'すべて'),
-    ...defs.order.map((k) => btn(k, defs.sources[k].label, defs.sources[k].color)),
-    tagFilter ? el('button', { class: 'filter on tag-filter', title: 'タグの絞り込みを外す', onclick: () => setTag(null) }, `#${tagFilter} ×`) : null,
+  fill($('#filters'),
+    btn('all', T.all),
+    ...defs.order.map((k) => btn(k, nameOf(defs.sources[k]), defs.sources[k].color)),
+    tagFilter ? el('button', { class: 'filter on tag-filter', title: T.clearTag, lang: tagLang(tagFilter), onclick: () => setTag(null) }, `#${tagFilter} ×`) : null,
   );
 }
 
@@ -235,13 +273,14 @@ function inView() {
 function card(r) {
   const g = mainOf(r);
   const p = r.photos[0];
+  const place = words(r, 'place', r.place);
   return el('li', {}, el('button', { class: 'card', onclick: () => open(r.id, { fly: true }) },
     p ? el('img', { src: p.thumb, alt: '', loading: 'lazy', width: 96, height: 72 })
       : el('span', { class: 'noimg', style: `--c:${g.color}` }),
     el('span', { class: 'card-body' },
-      el('span', { class: 'card-title' }, r.title),
-      el('span', { class: 'card-meta' }, el('span', { class: 'dot', style: `--c:${g.color}` }), g.label,
-        r.place ? ` · ${r.place}` : ''),
+      el('span', { class: 'card-title' }, words(r, 'title', r.title)),
+      el('span', { class: 'card-meta' }, el('span', { class: 'dot', style: `--c:${g.color}` }), nameOf(g),
+        place ? [' · ', place] : ''),
       el('span', { class: 'card-meta' }, fmtDate(r.date), r.duration ? ` · ${fmtDuration(r.duration)}` : ''),
     ),
   ));
@@ -249,14 +288,12 @@ function card(r) {
 
 function renderList() {
   const items = inView();
-  $('#list-toggle').textContent = all.length ? `一覧（${items.length} 件）` : '一覧';
+  $('#list-toggle').textContent = all.length ? T.listN(items.length) : T.list;
   if (!listOpen || !$('#detail').hidden) return;
   const key = `${sourceFilter}|${tagFilter}|${items.map((r) => r.id).join(',')}`;
   if (key === lastListKey) return;
   lastListKey = key;
-  $('#count').textContent = all.length === 0
-    ? 'まだ録音がありません'
-    : items.length ? `${items.length} 件の録音` : 'この範囲に録音はありません';
+  $('#count').textContent = all.length === 0 ? T.none : items.length ? T.count(items.length) : T.emptyHere;
   $('#list').replaceChildren(...items.map(card));
 }
 
@@ -286,7 +323,7 @@ function gallery(photos) {
   const main = el('img', { class: 'photo', src: first.src, alt: '', width: first.w, height: first.h });
   const thumbs = photos.length > 1
     ? el('div', { class: 'thumbs' }, photos.map((p) => el('button', {
-      'aria-label': '写真を切り替える',
+      'aria-label': T.photo,
       onclick: () => { main.src = p.src; main.width = p.w; main.height = p.h; },
     }, el('img', { src: p.thumb, alt: '' }))))
     : null;
@@ -299,7 +336,10 @@ function renderDetail(r) {
   for (const f of [...defs.shared, ...r.sources.flatMap((k) => sourceOf(k).fields)]) {
     const v = r.details[f.key];
     if (v == null) continue;
-    rows.push(el('dt', {}, f.label), el('dd', {}, [].concat(v).join('、')));
+    const shown = f.type === 'text'
+      ? (f.translate ? words(r, f.key, v) : v)
+      : [].concat(v).map((x) => optionName(f, x)).join(T.sep);
+    rows.push(el('dt', {}, nameOf(f)), el('dd', {}, shown));
   }
   // 長さが出るように、先頭（メタデータ）だけ読んでおく
   const audio = el('audio', {
@@ -310,26 +350,35 @@ function renderDetail(r) {
   // 印は見た目だけのもので、/admin は Access が守る。サーバーには何も聞かない
   let admin = false;
   try { admin = localStorage.getItem('fieldrec-admin') === '1'; } catch { /* 読めなければ出さない */ }
+  const place = words(r, 'place', r.place);
+  const note = words(r, 'note', r.note);
   fill($('#detail'),
     el('div', { class: 'detail-top' },
-      el('button', { class: 'back', onclick: close }, listOpen ? '← 一覧へ' : '← 地図へ'),
-      admin ? el('a', { class: 'admin-edit', href: `/admin/?edit=${encodeURIComponent(r.id)}` }, '編集') : null),
+      el('button', { class: 'back', onclick: close }, listOpen ? T.toList : T.toMap),
+      admin ? el('a', { class: 'admin-edit', href: `/admin/?edit=${encodeURIComponent(r.id)}` }, T.edit) : null),
     r.photos.length ? gallery(r.photos) : null,
-    el('h2', {}, r.title),
+    el('h2', {}, words(r, 'title', r.title)),
     // 主な音、続いてほかに聞こえる音。点と名前は折り返しで離さない
-    el('p', { class: 'meta' }, r.sources.flatMap((k, i) => [i ? '・' : null, el('span', { class: 'src' },
-      el('span', { class: 'dot', style: `--c:${sourceOf(k).color}` }), sourceOf(k).label)])),
+    el('p', { class: 'meta' }, r.sources.flatMap((k, i) => [i ? (EN ? ' · ' : '・') : null, el('span', { class: 'src' },
+      el('span', { class: 'dot', style: `--c:${sourceOf(k).color}` }), nameOf(sourceOf(k)))])),
     el('p', { class: 'meta' }, fmtDate(r.date),
-      r.place ? ` · ${r.place}` : '', r.duration ? ` · ${fmtDuration(r.duration)}` : ''),
+      place ? [' · ', place] : '', r.duration ? ` · ${fmtDuration(r.duration)}` : ''),
     audio,
     rows.length ? el('dl', { class: 'fields' }, rows) : null,
-    r.note ? el('p', { class: 'note' }, r.note) : null,
+    note ? el('p', { class: 'note' }, note) : null,
     r.tags.length ? el('ul', { class: 'tags' }, r.tags.map((t) => el('li', {},
-      el('button', { onclick: () => setTag(t) }, `#${t}`)))) : null,
+      el('button', { lang: tagLang(t), onclick: () => setTag(t) }, `#${t}`)))) : null,
   );
   $('#detail').hidden = false;
   updatePanel();
   $('#panel').scrollTop = 0;
+}
+
+// 言葉を替えるリンク（日本語 ⇄ English）。開いている録音を # で渡し、替えた先でも開く
+function syncLang() {
+  const a = $('#lang');
+  if (!a) return; // キャッシュに残った前の HTML には無い
+  a.href = a.getAttribute('href').split('#')[0] + (selected ? `#${encodeURIComponent(selected)}` : '');
 }
 
 function open(id, { fly }) {
@@ -337,6 +386,7 @@ function open(id, { fly }) {
   if (!r) return;
   stopSpin();
   selected = id;
+  syncLang();
   highlight();
   if (location.hash !== `#${id}`) history.replaceState(null, '', `#${id}`);
   if (fly && map) map.flyTo({ center: [r.lon, r.lat], zoom: Math.max(map.getZoom(), 9), essential: true });
@@ -351,6 +401,7 @@ function close() {
   d.replaceChildren();
   updatePanel();
   selected = null;
+  syncLang();
   highlight();
   history.replaceState(null, '', location.pathname + location.search);
   lastListKey = '';
@@ -374,10 +425,12 @@ async function load() {
     if (!r.ok) throw new Error(`${path}: ${r.status}`);
     return r.json();
   });
-  const [g, data] = await Promise.all([get('data/definitions.json'), get('data/recordings.json')]);
+  const [g, data] = await Promise.all([get(at('data/definitions.json')), get(at('data/recordings.json'))]);
   defs = g;
   all = data.features.map((f) => ({
     ...f.properties, lon: f.geometry.coordinates[0], lat: f.geometry.coordinates[1],
+    audio: at(f.properties.audio),
+    photos: f.properties.photos.map((p) => ({ ...p, src: at(p.src), thumb: at(p.thumb) })),
   }));
   byId = new Map(all.map((r) => [r.id, r]));
 }
@@ -387,7 +440,7 @@ async function load() {
     await load();
   } catch (e) {
     setListOpen(true);
-    $('#count').textContent = `読み込めませんでした（${e.message}）`;
+    $('#count').textContent = T.failed(e.message);
     return;
   }
   renderFilters();

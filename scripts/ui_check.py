@@ -1,11 +1,13 @@
-"""画面の通しの確認：管理画面でアップロード（タグの札と候補を含む） → 公開ページの地球儀・詳細・絞り込み・編集への入り口 → スマホの幅
-→ 編集で聴く・マスタリングの上書き → 写真が先・音声が先の登録 → 一覧の検索と絞り込み・切る候補。
+"""画面の通しの確認：管理画面でアップロード（タグの札と候補、英訳を頼む文と貼った英訳を含む） → 公開ページの地球儀・詳細・
+絞り込み・編集への入り口・英語のページ → スマホの幅 → 編集で聴く・マスタリングの上書き → 写真が先・音声が先の登録
+→ 一覧の検索と絞り込み（英語なし）・切る候補 → 英語の無い録音の英語のページ。
 
 scripts/ui-check.sh から呼ぶ。引数：サーバーの URL、素材のディレクトリ、スクリーンショットの置き場所。
 失敗したら 0 以外で終わる。
 """
 
 import base64
+import re
 import shutil
 import struct
 import subprocess
@@ -114,7 +116,8 @@ if shutil.which("sips"):  # macOS だけ。HEIC の中の EXIF も読めるか�
 with sync_playwright() as p:
     browser = p.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader",
                                       "--autoplay-policy=no-user-gesture-required"])
-    ctx = browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
+    ctx = browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP",
+                              permissions=["clipboard-read", "clipboard-write"])
 
     # ---- 管理画面 ----
     page = ctx.new_page()
@@ -130,6 +133,9 @@ with sync_playwright() as p:
     check(other.is_hidden(), "主な音を選ぶまでは、ほかに聞こえる音を出さない")
     main.get_by_role("button", name="ラジオ").click()
     check(page.locator("input[placeholder*='kHz']").count() == 1, "ラジオに周波数の欄があり、例が出る")
+    en_keys = "#en-fields input"
+    check(page.locator(en_keys).evaluate_all("(l) => l.map((i) => i.dataset.key)") == ["station", "language", "receiver"],
+          "英語の欄は言葉の項目だけ（周波数と時刻には無い）")
     main.get_by_role("button", name="生きもの").click()
     check(page.locator("input[placeholder*='kHz']").count() == 0, "主な音を替えると、前の主な音の欄は消える")
     check(other.get_by_role("button", name="生きもの").count() == 0, "主な音は、ほかに聞こえる音の選択肢に出ない")
@@ -148,6 +154,27 @@ with sync_playwright() as p:
     check(page.evaluate("tags") == ["dawn", "鳥"] and page.input_value("#tag-input") == "タイ",
           "タグは Enter かカンマで 1 つずつ札になる")
     page.fill("textarea[name=note]", "寺の上の森。\n5 時半ごろから鳥が増える。")
+
+    # 英語：たたんだ欄。英訳を頼む文をコピーし、返ってきた JSON を貼ると英語の欄に入る
+    check(page.locator(en_keys).evaluate_all("(l) => l.map((i) => i.dataset.key)") == ["species"]
+          and page.inner_text("#en-state") == "（英語なし）", "主な音を替えると英語の欄も替わり、見出しに英語なしと出る")
+    page.click("#english summary")
+    page.get_by_role("button", name="英訳を頼む文をコピー").click()
+    page.wait_for_function("document.querySelector('#en-result').textContent.includes('コピーしました')")
+    asked_text = page.evaluate("navigator.clipboard.readText()")
+    check('"title": "夜明けの森"' in asked_text and '"species": "オオルリ"' in asked_text and '"note": "寺の上の森。' in asked_text
+          and "Wildlife, Elements" in asked_text and "Setting: Forest" in asked_text and "dawn" not in asked_text,
+          "英訳を頼む文に、訳す日本語の JSON と分類・選択肢の英語の名前が入る（タグは入らない）")
+    page.fill("#en-paste", "英訳です")
+    check("JSON が見つかりません" in page.inner_text("#en-result"), "JSON でないものを貼ると、そう出る")
+    page.fill("#en-paste", 'Here it is:\n```json\n{"title": "Dawn in the forest", "place": "Doi Suthep, Chiang Mai",'
+              ' "species": "Blue-and-white flycatcher", "frequency": "9410 kHz"}\n```')
+    check(page.input_value("input[name=title_en]") == "Dawn in the forest"
+          and page.input_value("#en-fields input[data-key=species]") == "Blue-and-white flycatcher"
+          and "入れました：タイトル、場所の名前、生き物の名前" in page.inner_text("#en-result"),
+          "コードブロックに入った英訳を貼っても、英語の欄に入る（出していない項目は使わない）")
+    check(page.inner_text("#en-state") == "（英語なし：メモ）", "英語の足りない項目が見出しに出る")
+    page.screenshot(path=str(SHOTS / "admin-english.png"), full_page=True)
     page.wait_for_timeout(2500)
     page.locator("#pick-map canvas").click(position={"x": 420, "y": 140})
     check(page.input_value("input[name=coords]") != "", "地図をクリックすると位置が入る")
@@ -196,6 +223,7 @@ with sync_playwright() as p:
     published.locator(".item .mastering summary").click()
     info = published.locator(".item .mastering").inner_text()
     check("入力" in info and "出力" in info and "dBTP" in info, "マスタリングの記録（入力・ゲイン・出力）が出る")
+    check(published.locator(".item .badge").inner_text() == "英語なし：メモ", "一覧に、英語の足りない項目の印が出る")
     page.screenshot(path=str(SHOTS / "admin-list.png"), full_page=True)
     rid = published.locator(".item").get_attribute("data-id")
     published.get_by_role("link", name="編集").click()
@@ -207,10 +235,18 @@ with sync_playwright() as p:
     check(main.locator(".on").inner_text() == "生きもの"
           and other.get_by_role("button", name="自然現象").get_attribute("aria-pressed") == "true",
           "編集のときに主な音とほかに聞こえる音が戻る")
+    check(page.input_value("input[name=title_en]") == "Dawn in the forest"
+          and page.input_value("#en-fields input[data-key=species]") == "Blue-and-white flycatcher",
+          "編集のときに英語が戻る")
     page.fill("input[name=title]", "朝の森")
+    page.click("#english summary")
+    page.fill("input[name=title_en]", "Morning forest")
+    page.fill("textarea[name=note_en]", "The forest above the temple.\nMore birds from about 5:30.")
+    check(page.inner_text("#en-state") == "（入れてある）", "英語がそろうと、見出しにそう出る")
     page.get_by_role("button", name="情報を保存").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('保存しました')")
     check(page.url.endswith("#/published") and page.is_visible("#view-published"), "保存すると、来た一覧へ戻る")
+    check(published.locator(".item .badge").count() == 0, "英語がそろうと、一覧の印が消える")
 
     # ---- 公開ページ ----
     pub = ctx.new_page()
@@ -288,6 +324,45 @@ with sync_playwright() as p:
     pub.wait_for_selector("#detail:not([hidden]) .admin-edit")
     check(pub.get_attribute("#detail .admin-edit", "href") == f"/admin/?edit={rid}",
           "管理画面を開いたブラウザでは、公開ページの詳細に「編集」が出る")
+
+    # 英語のページ：開いている録音のまま移り、文と名前と日付が英語になる。タグはそのまま
+    check(pub.get_attribute("#lang", "href") == f"en/#{rid}", "言葉を替えるリンクは、開いている録音を渡す")
+    pub.click("#lang")
+    pub.wait_for_selector("#detail:not([hidden]) audio")
+    en_detail = pub.inner_text("#detail")
+    check(pub.url.endswith(f"/en/#{rid}") and pub.inner_text("#detail h2") == "Morning forest",
+          "英語のページへ移っても、同じ録音が開いている")
+    check(all(w in en_detail for w in ("Wildlife", "Elements", "Setting", "Forest", "Time of day", "Dawn",
+                                       "Species", "Blue-and-white flycatcher", "Doi Suthep", "The forest above the temple.",
+                                       "#dawn", "#鳥", "#タイ", "Edit"))
+          and "オオルリ" not in en_detail and "寺の上" not in en_detail,
+          "英語のページの詳細は、分類・項目・選択肢・文が英語で、タグはそのまま")
+    check(pub.evaluate("[...document.querySelectorAll('#detail [lang=ja]')].filter((e) => !e.closest('.tags')).length")
+          == 0, "英語のある録音には、日本語の文を出さない")
+    check(pub.evaluate("[...document.querySelectorAll('#detail .tags button')].map((b) => [b.textContent, b.lang])")
+          == [["#dawn", ""], ["#鳥", "ja"], ["#タイ", "ja"]], "英語のページでは、日本語の文字のタグにだけ lang=\"ja\" を付ける")
+    check(re.search(r"\b\d{1,2} (January|February|March|April|May|June|July|August|September|October|November|December)"
+                    r" \d{4}\b", en_detail) is not None, "英語のページの日付は英語")
+    check(pub.get_attribute("#detail audio", "src").endswith(f"/audio/{rid}.mp3") and "/en/" not in
+          pub.get_attribute("#detail audio", "src"), "英語のページも、MP3 は公開ディレクトリの一番上から読む")
+    pub.wait_for_function("map?.isStyleLoaded()", timeout=30000)
+    check(
+        pub.evaluate(
+            "map.getStyle().layers.some((l) => JSON.stringify(l.layout?.['text-field'] ?? '')"
+            ".startsWith('[\"coalesce\",[\"get\",\"name:en\"]'))"
+        ),
+        "英語のページの地名は英語の名前を先に出す",
+    )
+    check(pub.inner_text("#list-toggle") == "List (1)" and "All" in pub.inner_text("#filters"),
+          "英語のページの画面の言葉は英語")
+    pub.screenshot(path=str(SHOTS / "public-en-detail.png"))
+    check(pub.get_attribute("#lang", "href") == f"../#{rid}", "英語のページから日本語へのリンクも、開いている録音を渡す")
+    pub.click("#lang")
+    pub.wait_for_selector("#detail:not([hidden]) audio")
+    check(pub.url.endswith(f"/#{rid}") and "/en/" not in pub.url and pub.inner_text("#detail h2") == "朝の森",
+          "日本語のページへ戻っても、同じ録音が開いている")
+    pub.goto(f"{BASE}/#{rid}")
+    pub.wait_for_selector("#detail:not([hidden]) .admin-edit")
     pub.click("#detail .admin-edit")
     pub.wait_for_function("document.querySelector('#form-title')?.textContent.startsWith('編集：')")
     check(pub.url.endswith(f"/admin/#/edit/{rid}") and pub.inner_text("#form-title") == "編集：朝の森",
@@ -564,6 +639,8 @@ with sync_playwright() as p:
     check(shown_titles() == ["朝の森"], "半角カタカナで、カタカナのタグを探せる")
     page.fill("#search", "おおるり")
     check(shown_titles() == ["朝の森"], "ひらがなで、カタカナの項目の値を探せる")
+    page.fill("#search", "flycatcher")
+    check(shown_titles() == ["朝の森"], "英語でも探せる")
     page.fill("#search", "存在しない言葉")
     check(shown_titles() == [] and "当てはまる録音はありません" in page.inner_text("#published-list"),
           "当たらなければ、そう出る")
@@ -575,6 +652,10 @@ with sync_playwright() as p:
     page.locator("#source-filter").get_by_role("button", name="人").click()
     page.locator("#source-filter").get_by_role("button", name="自然現象").click()
     check(len(shown_titles()) == 4, "絞り込みを外すと全部出る")
+    page.check("#no-en")
+    check(sorted(shown_titles()) == sorted(["写真が先", "音声が先", "風の端"])
+          and item_c.locator(".badge").inner_text() == "英語なし", "「英語なしだけ」で英語の足りない録音だけになり、印が出る")
+    page.uncheck("#no-en")
     page.screenshot(path=str(SHOTS / "admin-published.png"), full_page=True)
 
     item_c.get_by_role("link", name="編集").click()
@@ -617,6 +698,20 @@ with sync_playwright() as p:
     check(page.input_value("input[name=trim_start]") == "0" and page.input_value("input[name=trim_end]") == "0"
           and page.is_hidden("#suggested-hint"), "候補があるのに切る欄を空で保存すると、0 を残して候補を入れ直さない")
     page.wait_for_function("items.find((r) => r.title === '風の端')?.status === 'ready'", timeout=90000)
+
+    # 英語の無い録音も英語のページに出し、文は日本語のまま lang="ja" を付けて出す
+    wid = item_c.get_attribute("data-id")
+    pub.goto(f"{BASE}/en/")
+    pub.wait_for_function("document.querySelector('#list-toggle').textContent === 'List (4)'", timeout=30000)
+    check(True, "英語のページにも、英語の無い録音を含めて全部出る")
+    pub.evaluate(f"location.hash = '{wid}'")
+    pub.wait_for_selector("#detail:not([hidden]) audio")
+    check(pub.inner_text("#detail h2 [lang=ja]") == "風の端" and "Elements" in pub.inner_text("#detail .meta"),
+          "英語の無い録音は、英語のページでも日本語のまま出す（lang=\"ja\" を付ける）")
+    mp.goto(f"{BASE}/en/#{rid}")
+    mp.wait_for_selector("#detail:not([hidden]) audio")
+    mp.wait_for_timeout(1000)
+    mp.screenshot(path=str(SHOTS / "mobile-en-detail.png"))
     browser.close()
 
 check(not errors, "画面のエラーが無い")

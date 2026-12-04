@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>fieldrec — a map of field recordings</title>
+<meta name="description" content="Field recordings of wildlife, the elements, people and radio from around the world. Find them on the globe and listen.">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<!-- 英語のページ。要素と id は ../index.html と同じにする（同じ app.js が動かす。publish.rs のテストが見る） -->
+<div id="map" role="region" aria-label="Map of recordings"></div>
+<header class="top">
+  <h1>fieldrec</h1>
+  <a id="lang" class="lang" href="../" hreflang="ja" lang="ja">日本語</a>
+  <nav id="filters" aria-label="Filters"></nav>
+</header>
+<button id="list-toggle" class="list-toggle" aria-controls="panel" aria-expanded="false">List</button>
+<aside id="panel" hidden>
+  <div id="panel-list">
+    <div class="panel-head">
+      <p id="count" class="count"></p>
+      <button id="list-close" class="close" aria-label="Close the list">×</button>
+    </div>
+    <ul id="list" class="cards"></ul>
+  </div>
+  <article id="detail" hidden></article>
+</aside>
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script src="../app.js"></script>
+</body>
+</html>

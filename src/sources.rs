@@ -8,6 +8,8 @@
 //!
 //! 項目と選択肢はここだけで決める。管理画面と公開ページは、ここから作った JSON（definitions）を読む。
 //! 選択肢は（保存する値, 英語の名前）の組。保存する値は日本語のまま。
+//! 言葉で書く文字の項目（生き物の名前など）には、録音ごとに英語も入れられる（translate）。
+//! 周波数や時刻のように、どちらの言葉でも同じ書き方の項目には入れない。
 //! マスタリングの型は profiles.rs にあり、分類とは結び付けない（分類からはおすすめを出すだけ）。
 
 use serde_json::{Map, Value, json};
@@ -31,6 +33,8 @@ pub struct Field {
     pub options: &'static [(&'static str, &'static str)],
     /// 入力欄の例（文字の項目だけ）
     pub hint: &'static str,
+    /// 英語も入れる文字の項目か（records::validate_en が読む）
+    pub translate: bool,
 }
 
 impl Field {
@@ -42,15 +46,26 @@ impl Field {
 type Options = &'static [(&'static str, &'static str)];
 
 const fn multi(key: &'static str, label: &'static str, label_en: &'static str, options: Options) -> Field {
-    Field { key, label, label_en, kind: Kind::Multi, options, hint: "" }
+    Field { key, label, label_en, kind: Kind::Multi, options, hint: "", translate: false }
 }
 
 const fn single(key: &'static str, label: &'static str, label_en: &'static str, options: Options) -> Field {
-    Field { key, label, label_en, kind: Kind::Single, options, hint: "" }
+    Field { key, label, label_en, kind: Kind::Single, options, hint: "", translate: false }
 }
 
+/// 言葉で書く文字の項目（英語も入れる）
 const fn text(key: &'static str, label: &'static str, label_en: &'static str, hint: &'static str) -> Field {
-    Field { key, label, label_en, kind: Kind::Text, options: &[], hint }
+    Field { key, label, label_en, kind: Kind::Text, options: &[], hint, translate: true }
+}
+
+/// 数や記号で書く文字の項目（どちらの言葉でも同じなので、英語は入れない）
+const fn literal(
+    key: &'static str,
+    label: &'static str,
+    label_en: &'static str,
+    hint: &'static str,
+) -> Field {
+    Field { key, label, label_en, kind: Kind::Text, options: &[], hint, translate: false }
 }
 
 #[derive(Debug)]
@@ -181,9 +196,9 @@ pub static SOURCES: &[Source] = &[
                     ("その他", "Other"),
                 ],
             ),
-            text("frequency", "周波数", "Frequency", "例：9410 kHz、82.5 MHz"),
+            literal("frequency", "周波数", "Frequency", "例：9410 kHz、82.5 MHz"),
             text("station", "局名", "Station", "例：BBC World Service"),
-            text("time_utc", "受信した時刻（UTC）", "Time received (UTC)", "例：21:30"),
+            literal("time_utc", "受信した時刻（UTC）", "Time received (UTC)", "例：21:30"),
             text("language", "言語", "Language", "例：タイ語"),
             multi(
                 "content",
@@ -245,6 +260,7 @@ fn field_json(f: &Field) -> Value {
         "options": f.options.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
         "options_en": f.options.iter().map(|(_, en)| *en).collect::<Vec<_>>(),
         "hint": f.hint,
+        "translate": f.translate,
     })
 }
 
@@ -269,6 +285,11 @@ pub fn definitions() -> Value {
             "target_lufs": p.preset.target_lufs, "max_limit_db": p.preset.max_limit_db,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// 分類の並び（検査済み）に出す項目のうち、英語も入れる項目。
+pub fn translated_for(sources: &[String]) -> impl Iterator<Item = &'static Field> + '_ {
+    fields_for(sources).filter(|f| f.translate)
 }
 
 /// 分類の並び（検査済み）の項目に沿った値だけを残す。選択肢にない値はエラーにする。
@@ -397,6 +418,24 @@ mod tests {
             assert!(
                 !f.label_en.is_empty() && f.options.iter().all(|(v, en)| !v.is_empty() && !en.is_empty())
             );
+            assert!(!f.translate || f.kind == Kind::Text, "{}", f.key);
         }
+    }
+
+    #[test]
+    fn words_take_english_and_numbers_do_not() {
+        let all = keys(&[BIOPHONY, GEOPHONY, ANTHROPHONY, RADIO]);
+        let translated: Vec<&str> = translated_for(&all).map(|f| f.key).collect();
+        assert_eq!(
+            translated,
+            ["species", "event", "performer", "instruments", "station", "language", "receiver"]
+        );
+        let d = definitions();
+        let radio = d["sources"][RADIO]["fields"].as_array().unwrap();
+        let flag = |key: &str| radio.iter().find(|f| f["key"] == key).unwrap()["translate"].clone();
+        assert_eq!(
+            (flag("frequency"), flag("station"), flag("band")),
+            (json!(false), json!(true), json!(false))
+        );
     }
 }

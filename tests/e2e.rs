@@ -190,6 +190,8 @@ fn upload_master_publish_edit_delete() {
         "title": "夜明けの森", "sources": ["biophony", "geophony"], "recorded_on": "2026-12-15",
         "details": {"scene": ["森"], "species": "オオルリ", "kind": ["祭り"]}, "tags": "dawn, 鳥",
         "place": "Doi Suthep", "note": "1 行目\n2 行目", "lat": 18.8048, "lon": 98.9216,
+        // 英語は入れられる項目だけ残る（人を選んでいないので行事・曲名は捨てる）
+        "en": {"title": "Dawn in the forest", "species": "Narcissus flycatcher", "event": "x", "scene": "Forest"},
     });
     let (status, err) = c.json("POST", "/admin/api/recordings", Some(body.clone()));
     assert_eq!(status, 400, "{err}");
@@ -208,6 +210,7 @@ fn upload_master_publish_edit_delete() {
     assert!(rec["gain_db"].as_f64().unwrap() > 5.0, "{rec}");
     // 選んでいない分類（人）の項目は捨てる。おすすめの型は「残す」で、それで作る
     assert_eq!(rec["details"], json!({"scene": ["森"], "species": "オオルリ"}), "{rec}");
+    assert_eq!(rec["en"], json!({"title": "Dawn in the forest", "species": "Narcissus flycatcher"}), "{rec}");
     assert_eq!(rec["recommended"], "keep", "{rec}");
     // 受領書：使った型と値、測った値と、作った MP3 を測った値
     assert_eq!(rec["mastering"]["plan"]["profile"], "keep", "{rec}");
@@ -226,6 +229,7 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(defs["order"], json!(["biophony", "geophony", "anthrophony", "radio"]));
     assert_eq!(f["geometry"]["coordinates"], json!([98.9216, 18.8048]));
     assert_eq!(f["properties"]["tags"], json!(["dawn", "鳥"]));
+    assert_eq!(f["properties"]["en"], rec["en"]);
     assert_eq!(f["properties"]["photos"][0]["thumb"], format!("photos/{id}-0-s.jpg"));
     let mp3 = public.join(format!("audio/{id}.mp3"));
     let loud = mastering::measure(&mp3, &[]).unwrap();
@@ -241,16 +245,36 @@ fn upload_master_publish_edit_delete() {
     // 原本はそのまま残り、メタデータの写しがある
     assert_eq!(std::fs::read(originals.join(&id).join("audio.wav")).unwrap(), std::fs::read(&wav).unwrap());
     assert!(originals.join(&id).join("photo-0.heic").exists());
-    assert!(originals.join(&id).join("meta.json").exists());
-    // 公開ページも出せる（開発用の設定）
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(originals.join(&id).join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["en"], rec["en"]);
+    // 公開ページも出せる（開発用の設定）。英語のページは /en/（/en は /en/ へ回す）
     let (status, _) = c.json("GET", "/", None);
     assert_eq!(status, 200);
+    for path in ["/en/", "/en"] {
+        let res = c.agent.get(c.url(path)).call().unwrap();
+        assert_eq!(res.status().as_u16(), 200, "{path}");
+        assert!(res.into_body().read_to_string().unwrap().contains("<html lang=\"en\">"), "{path}");
+    }
 
-    // 文字だけの編集はすぐ一覧に出る
-    let (status, _) =
-        c.json("PATCH", &format!("/admin/api/recordings/{id}"), Some(json!({"title": "朝の森"})));
+    // 文字だけの編集はすぐ一覧に出る。英語は渡すと置き換わり、長すぎれば断る
+    let (status, _) = c.json(
+        "PATCH",
+        &format!("/admin/api/recordings/{id}"),
+        Some(json!({"title": "朝の森", "en": {"title": "Morning forest", "note": "Line 1"}})),
+    );
     assert_eq!(status, 200);
-    assert_eq!(read_index(&public)["features"][0]["properties"]["title"], "朝の森");
+    let props = &read_index(&public)["features"][0]["properties"];
+    assert_eq!(
+        (&props["title"], &props["en"]),
+        (&json!("朝の森"), &json!({"title": "Morning forest", "note": "Line 1"}))
+    );
+    let (status, err) = c.json(
+        "PATCH",
+        &format!("/admin/api/recordings/{id}"),
+        Some(json!({"en": {"title": "x".repeat(361)}})),
+    );
+    assert_eq!(status, 400, "{err}");
 
     // 分類を変えても、おすすめの型が同じならやり直さない（rev は 0 のまま）
     let (status, view) = c.json(

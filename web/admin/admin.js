@@ -42,6 +42,7 @@ const inputs = form.elements; // inputs.title はフォーム自身の title 属
 let defs = null; // 分類・項目・マスタリングの型の定義（サーバーの sources.rs から）
 let sources = []; // 音の分類のキー。先頭が主な音
 let details = {};
+let enDetails = {}; // 言葉の項目（生き物の名前など）の英語。キー → 文
 let point = null; // { lat, lon }
 let photos = []; // まだ送っていない写真 { file, large: { blob, w, h }, small: { blob }, url, gps }
 let editing = null; // 直している録音の ID
@@ -156,8 +157,11 @@ function renderSources() {
 
 // 出す項目：共通の項目と、選んだ分類の項目（分類の並びの順）
 const fieldsFor = (list) => [...defs.shared, ...list.flatMap((k) => defs.sources[k]?.fields || [])];
+// そのうち英語も入れる言葉の項目（sources.rs の translate。周波数や時刻は入れない）
+const translatedFor = (list) => fieldsFor(list).filter((f) => f.translate);
 
 function renderFields() {
+  renderEnFields();
   const box = $('#fields');
   if (!sources.length) { box.replaceChildren(); return; }
   box.replaceChildren(...fieldsFor(sources).map((f) => {
@@ -186,6 +190,160 @@ function renderFields() {
     }));
   }));
 }
+
+// ---- 英語（英語のページ /en/ に出す文。英語の無い項目は、英語のページでも日本語のまま出る） ----
+
+// 言葉の項目の英語の欄。選んだ分類の項目に合わせ、入れた値は分類を替えても残す（送るのは出している分だけ）。
+// 英語の長さの上限は日本語の 3 倍（records::EN_FACTOR。英訳は文字が多くなる）
+function renderEnFields() {
+  $('#en-fields').replaceChildren(...translatedFor(sources).map((f) => el('label', {}, `${f.label}（英語）`,
+    el('input', {
+      value: enDetails[f.key] || '', maxlength: 600, autocomplete: 'off', lang: 'en', 'data-key': f.key,
+      oninput: (e) => { enDetails[f.key] = e.target.value; },
+    }))));
+  showEnState();
+}
+
+// フォームの英語（空は除く）
+function formEnglish() {
+  const out = {};
+  const put = (key, v) => { const t = String(v ?? '').trim(); if (t) out[key] = t; };
+  put('title', inputs.title_en.value);
+  put('place', inputs.place_en.value);
+  put('note', inputs.note_en.value);
+  for (const f of translatedFor(sources)) put(f.key, enDetails[f.key]);
+  return out;
+}
+
+// 英語を入れる項目：タイトル・場所の名前・メモと、言葉の項目。[キー, 名前, 日本語] の並び
+const englishItems = (r) => [
+  ['title', 'タイトル', r.title], ['place', '場所の名前', r.place], ['note', 'メモ', r.note],
+  ...translatedFor(r.sources || []).map((f) => [f.key, f.label, r.details?.[f.key]]),
+].map(([key, label, ja]) => [key, label, String(ja ?? '').trim()]);
+
+// 日本語があって英語が無い項目の名前
+const enMissing = (r) => englishItems(r).filter(([key, , ja]) => ja && !r.en?.[key]).map(([, label]) => label);
+
+// 英語の足りない録音の印：何も訳していなければ「英語なし」、一部なら「英語なし：メモ」
+function enMark(r) {
+  const missing = enMissing(r);
+  if (!missing.length) return '';
+  return Object.keys(r.en || {}).length ? `英語なし：${missing.join('、')}` : '英語なし';
+}
+
+const formRecord = () => ({
+  title: inputs.title.value, place: inputs.place.value, note: inputs.note.value, sources, details, en: formEnglish(),
+});
+
+// たたんだ「英語」の見出しに、足りない項目を出す
+function showEnState() {
+  if (!defs) return; // 定義を読む前（読めなかったとき）は、項目がわからない
+  const r = formRecord();
+  const mark = enMark(r);
+  const done = !mark && Object.keys(r.en).length > 0;
+  $('#en-state').textContent = mark ? `（${mark}）` : done ? '（入れてある）' : '';
+  $('#en-state').classList.toggle('done', done);
+}
+form.addEventListener('input', showEnState);
+
+function enResult(text, isError = false) {
+  const p = $('#en-result');
+  p.textContent = text;
+  p.classList.toggle('error', isError);
+}
+
+// 英訳を頼む文：訳す日本語を JSON で渡し、同じキーの JSON で返してもらう。分類と選んだ選択肢の
+// 英語の名前を、訳の手がかりに添える
+function enRequest() {
+  const items = englishItems(formRecord()).filter(([, , ja]) => ja);
+  if (!items.length) throw new Error('訳す日本語がありません（タイトルなどを先に入れてください）');
+  const chosen = fieldsFor(sources).filter((f) => f.type !== 'text').map((f) => {
+    const names = [].concat(details[f.key] ?? []).map((v) => f.options_en[f.options.indexOf(v)]).filter(Boolean);
+    return names.length ? `${f.label_en}: ${names.join(', ')}` : null;
+  }).filter(Boolean);
+  const context = [sources.map((k) => defs.sources[k]?.label_en).filter(Boolean).join(', '), ...chosen];
+  return [
+    'フィールド録音を地図から探して聴けるサイトの、英語のページに載せる文です。次の JSON の値を英語にしてください。',
+    '',
+    '- 元の文に無いことは足さない。長さと調子は元に合わせる',
+    '- 地名・生きもの・行事・団体などの名前は、英語で通っている名前があればそれを使い、無ければローマ字で書く',
+    '- 答えは、同じキーのまま値を英語にした JSON だけにする（説明は付けない）',
+    '',
+    `録音の分類と様子：${context.join(' / ')}`,
+    'キーの意味：',
+    ...items.map(([key, label]) => `- ${key}：${label}`),
+    '',
+    JSON.stringify(Object.fromEntries(items.map(([key, , ja]) => [key, ja])), null, 2),
+  ].join('\n');
+}
+
+$('#en-copy').addEventListener('click', async () => {
+  const box = $('#en-prompt');
+  let text;
+  try {
+    text = enRequest();
+  } catch (e) {
+    enResult(e.message, true);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    box.hidden = true;
+    enResult('英訳を頼む文をコピーしました。Claude などに貼り、返ってきた JSON を「英訳を貼る」に貼ってください');
+  } catch {
+    // コピーできないとき（ブラウザが断ったとき）は、文を出して自分で選んでもらう
+    box.value = text;
+    box.hidden = false;
+    box.select();
+    enResult('コピーできませんでした。下の文を選んでコピーしてください', true);
+  }
+});
+
+// 返ってきた JSON を読む。コードブロックや前後の文が付いていても、最初の { から最後の } までを読む
+function readEnglish(text) {
+  const from = text.indexOf('{');
+  const to = text.lastIndexOf('}');
+  if (from < 0 || to < from) throw new Error('JSON が見つかりません（{ から } までを貼ってください）');
+  let v;
+  try {
+    v = JSON.parse(text.slice(from, to + 1));
+  } catch {
+    throw new Error('JSON として読めません。返ってきた答えをそのまま貼ってください');
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('JSON のオブジェクト（{ … }）を貼ってください');
+  return v;
+}
+
+// 英訳を英語の欄に入れ、入れた項目の名前を返す。出していない項目のキーと、文字でない値は使わない
+function fillEnglish(v) {
+  const filled = [];
+  const take = (key, label, set) => {
+    if (typeof v[key] !== 'string' || !v[key].trim()) return;
+    set(v[key].trim());
+    filled.push(label);
+  };
+  take('title', 'タイトル', (t) => { inputs.title_en.value = t; });
+  take('place', '場所の名前', (t) => { inputs.place_en.value = t; });
+  take('note', 'メモ', (t) => { inputs.note_en.value = t; });
+  for (const f of translatedFor(sources)) take(f.key, f.label, (t) => { enDetails[f.key] = t; });
+  renderEnFields();
+  return filled;
+}
+
+$('#en-paste').addEventListener('input', (e) => {
+  const text = e.target.value.trim();
+  if (!text) {
+    enResult('');
+    return;
+  }
+  try {
+    const filled = fillEnglish(readEnglish(text));
+    if (!filled.length) throw new Error('入れられる項目がありません（キーは title・place・note などのまま返してもらってください）');
+    enResult(`入れました：${filled.join('、')}。確かめて直し、保存してください`);
+  } catch (err) {
+    enResult(err.message, true);
+  }
+});
 
 // ---- タグ（1 つずつ入れる。前に使ったタグを候補に出し、同じタグは前の書き方にそろえる） ----
 
@@ -739,6 +897,7 @@ function collectMeta() {
     title, sources, details: d,
     tags, note: inputs.note.value, place: inputs.place.value.trim(),
     recorded_on: inputs.recorded_on.value,
+    en: formEnglish(), // 出している項目の英語（編集では、これで全部を置き換える）
   };
   // 位置は後からでもよい（音声と位置がそろうと公開する）
   if (point) Object.assign(meta, { lat: point.lat, lon: point.lon });
@@ -762,6 +921,10 @@ function resetForm() {
   form.reset();
   sources = [];
   details = {};
+  enDetails = {};
+  $('#english').open = false;
+  $('#en-prompt').hidden = true;
+  enResult('');
   tags = [];
   renderTags();
   clearPhotos();
@@ -793,6 +956,11 @@ function startEdit(r) {
   tags = [...r.tags];
   renderTags();
   inputs.note.value = r.note;
+  const en = r.en || {};
+  inputs.title_en.value = en.title || '';
+  inputs.place_en.value = en.place || '';
+  inputs.note_en.value = en.note || '';
+  enDetails = structuredClone(en);
   setPoint(r.lat, r.lon, { fly: true });
   $('#cancel').hidden = false;
   $('#back').hidden = false;
@@ -1215,12 +1383,13 @@ function item(r) {
   const gain = r.published && r.gain_db != null ? `（${signed(r.gain_db)}）` : own;
   // 一度公開したものは、やり直し中も、やり直しに失敗した後も、前の MP3 で公開を続ける
   const still = r.published && r.status !== 'ready' ? '・前の MP3 で公開中' : '';
+  const en = enMark(r);
   return el('li', { class: 'item', 'data-id': r.id },
     thumb
       ? el('img', { src: thumb, alt: '', loading: 'lazy' })
       : el('div', { class: 'noimg', style: `--c:${main.color}` }, '写真なし'),
     el('div', { class: 'body' },
-      el('div', { class: 'title' }, r.title),
+      el('div', {}, el('span', { class: 'title' }, r.title), en ? el('span', { class: 'badge' }, en) : null),
       el('div', { class: 'meta' }, [sourceLabels(r).join('・'), r.recorded_on, r.place].filter(Boolean).join(' · ')),
       el('div', { class: `status ${r.status}` },
         r.status === 'waiting' ? waitingFor(r) : STATUS[r.status] || r.status, still, gain, r.error ? `：${r.error}` : ''),
@@ -1240,10 +1409,10 @@ function item(r) {
 const fold = (s) => String(s ?? '').normalize('NFKC').toLowerCase()
   .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
 
-// 探す相手：タイトル・場所・メモ・タグ・項目の値・分類の名前・ファイル名・ID・録音日
+// 探す相手：タイトル・場所・メモ・タグ・項目の値・英語・分類の名前・ファイル名・ID・録音日
 const haystack = (r) => fold([
   r.title, r.place, r.note, r.tags.join(' '), Object.values(r.details || {}).flat().join(' '),
-  sourceLabels(r).join(' '), r.audio_name, r.id, r.recorded_on,
+  Object.values(r.en || {}).join(' '), sourceLabels(r).join(' '), r.audio_name, r.id, r.recorded_on,
 ].join('\n'));
 
 const filterSources = new Set(); // 絞り込む分類（どれかが付いていれば出す。空ならすべて）
@@ -1270,8 +1439,10 @@ function renderPublished() {
   const all = items.filter((r) => r.published);
   const terms = fold($('#search').value).split(/\s+/).filter(Boolean);
   const noPhoto = $('#no-photo').checked;
+  const noEn = $('#no-en').checked;
   const shown = all.filter((r) => (!filterSources.size || r.sources.some((k) => filterSources.has(k)))
     && (!noPhoto || !r.photos.length)
+    && (!noEn || enMissing(r).length > 0)
     && (!terms.length || ((h) => terms.every((t) => h.includes(t)))(haystack(r))));
   $('#published-count').textContent = shown.length === all.length ? `${all.length} 件` : `${shown.length} 件（全 ${all.length} 件）`;
   $('#published-list').replaceChildren(...listOrEmpty(shown, all.length ? '当てはまる録音はありません' : 'まだありません'));
@@ -1288,6 +1459,7 @@ function renderLists() {
 
 $('#search').addEventListener('input', renderPublished);
 $('#no-photo').addEventListener('change', renderPublished);
+$('#no-en').addEventListener('change', renderPublished);
 
 async function refresh() {
   clearTimeout(refreshTimer);

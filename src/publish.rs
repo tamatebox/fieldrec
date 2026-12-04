@@ -2,6 +2,7 @@
 //!
 //! 公開ページは静的ファイルだけで動く。サーバーは録音を足したり直したりしたときに
 //! data/recordings.json を書き直すだけで、見る人の数に応じた処理はしない。
+//! 英語のページ（en/index.html）は同じ app.js・style.css・data を読み、言葉だけを替える。
 
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +17,7 @@ use crate::sources;
 /// 公開ページの HTML・JS・CSS。バイナリに埋め込み、公開ディレクトリに書き出す。
 const PUBLIC_ASSETS: &[(&str, &str)] = &[
     ("index.html", include_str!("../web/public/index.html")),
+    ("en/index.html", include_str!("../web/public/en/index.html")),
     ("app.js", include_str!("../web/public/app.js")),
     ("style.css", include_str!("../web/public/style.css")),
 ];
@@ -60,6 +62,8 @@ pub fn feature(rec: &Recording, pics: &[Photo]) -> Value {
             "tags": rec.tags,
             "note": rec.note,
             "place": rec.place,
+            // 英語のページに出す文。無い項目は、英語のページでも日本語のまま出す
+            "en": rec.en,
             "date": rec.recorded_on,
             "duration": (rec.duration.unwrap_or(0.0) * 10.0).round() / 10.0,
             "audio": audio_rel(&rec.id),
@@ -130,5 +134,26 @@ impl Publisher {
                 Err(e) => eprintln!("公開の同期を起動できない: {e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(html: &str) -> Vec<&str> {
+        html.split(" id=\"").skip(1).filter_map(|s| s.split('"').next()).collect()
+    }
+
+    /// 日本語と英語のページは同じ app.js が動かすので、要素の id をそろえる
+    #[test]
+    fn both_pages_have_the_same_elements() {
+        let (ja, en) = (PUBLIC_ASSETS[0], PUBLIC_ASSETS[1]);
+        assert_eq!((ja.0, en.0), ("index.html", "en/index.html"));
+        assert!(ids(ja.1).len() >= 10, "{:?}", ids(ja.1));
+        assert_eq!(ids(ja.1), ids(en.1));
+        assert!(ja.1.contains("<html lang=\"ja\">") && en.1.contains("<html lang=\"en\">"));
+        // 英語のページは 1 つ下の階層にあるので、CSS と JS は上から読む
+        assert!(en.1.contains("href=\"../style.css\"") && en.1.contains("src=\"../app.js\""));
     }
 }
