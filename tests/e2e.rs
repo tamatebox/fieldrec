@@ -265,7 +265,7 @@ fn upload_master_publish_edit_delete() {
     // ディレクトリへの転送はしない（前置きの /admin/preview が落ちた先へ飛ぶので）
     assert_eq!(c.json("GET", "/admin/preview/audio", None).0, 404);
     assert!(public.join(format!("photos/{id}-0.jpg")).exists());
-    // 録ったままの MP3（raw）：頭も終わりも切らず、音量も変えない（24bit の原本は 0 dBFS を超えないので下げない）
+    // 録ったままの MP3（raw）：頭も終わりも切らず、音量も変えない（24bit の整数の原本なので下げない）
     let props = wait_raw(&public, &id);
     assert_eq!(
         (&props["raw"], &props["raw_offset"]),
@@ -522,9 +522,10 @@ fn create(c: &Client, uid: &str, path: &Path, source: &str) -> String {
     created["id"].as_str().unwrap().to_string()
 }
 
-/// 録ったままの MP3（raw。画面では Original）：0 dBFS を超える原本（32bit float など）だけは、割れないところまで
-/// 下げる。整数の原本は、いちばん端の値（16bit の -32768）まで振れていても下げない。頭を切ると、手を入れた MP3 と
-/// ずれる秒数を一覧に出す。マスタリングをやり直しても作り直さない。起動したときは、公開中で raw の無いものを作る。
+/// 録ったままの MP3（raw。画面では Original）：0 dBFS を超える 32bit float の原本だけは、割れないところまで
+/// 下げる。整数の原本は、いちばん端の値（16bit の -32768）まで振れていても下げない。AAC の原本がデコードで
+/// わずかに超えるのも下げない。頭を切ると、手を入れた MP3 とずれる秒数を一覧に出す。マスタリングをやり直しても
+/// 作り直さない。起動したときは、公開中で raw の無いものを作る。
 /// （素材は決まった形の合成の音）
 #[test]
 fn raw_is_the_original_as_recorded() {
@@ -559,7 +560,7 @@ fn raw_is_the_original_as_recorded() {
     let orig = mastering::measure(&wav, &[]).unwrap();
     assert!((orig.i.unwrap() - loud.i.unwrap() - 7.0).abs() < 1.0, "{orig:?} {loud:?}");
 
-    // 16bit で -32768 まで振れている（割れて録れた）原本は、0 dBFS を超えないので下げない
+    // 16bit で -32768 まで振れている（割れて録れた）原本は、整数なので下げない
     let s16 = tmp.path().join("clipped16.wav");
     ffmpeg(&[
         "-f",
@@ -578,6 +579,28 @@ fn raw_is_the_original_as_recorded() {
         mastering::measure(&s16, &[]).unwrap(),
     );
     assert!((raw16.i.unwrap() - orig16.i.unwrap()).abs() < 0.3, "{raw16:?} {orig16:?}");
+
+    // 割れて録れた音を AAC にしたもの（デコードすると 0 dBFS を少し超える。iPhone の .m4a と同じ）も下げない。
+    // 前は超えた分と 1 dB を下げていた（この素材で 2 dB 近く）
+    let aac = tmp.path().join("clipped.m4a");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=clip(3*sin(2*PI*440*t)\\,-1\\,1):s=48000:d=4",
+        "-c:a",
+        "aac",
+        aac.to_str().unwrap(),
+    ]);
+    // 素材が本当に 0 dBFS を超えているかは、サンプルのピークで見る（measure の tp は 0 dBFS より上を読めない）
+    let peak_aac = mastering::sample_peak(&aac).unwrap().unwrap();
+    assert!(peak_aac > 0.0, "素材が 0 dBFS を超えていない: {peak_aac}");
+    let orig_aac = mastering::measure(&aac, &[]).unwrap();
+    let id_aac = create(&c, "df8fad5b-d9cb-469f-a165-70867728950e", &aac, "anthrophony");
+    c.wait_status(&id_aac, "ready");
+    wait_raw(&public, &id_aac);
+    let raw_aac = mastering::measure(&public.join(format!("audio/{id_aac}.raw.mp3")), &[]).unwrap();
+    assert!((raw_aac.i.unwrap() - orig_aac.i.unwrap()).abs() < 0.3, "{raw_aac:?} {orig_aac:?}");
 
     // 頭を 1.5 秒切ると、手を入れた MP3 は raw より 1.5 秒遅れて始まる。続けてもう 1 回やり直す
     // （処理は 1 件ずつなので、2 回目が終われば 1 回目の後の raw の確かめも済んでいる）。raw は作り直さない

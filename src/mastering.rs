@@ -48,6 +48,8 @@ pub struct Probe {
     pub channels: u32,
     /// 音声が MP3 か（拡張子ではなく、ffprobe の codec_name で見る）
     pub mp3: bool,
+    /// 音声が小数の PCM か（32bit float の WAV など。codec_name が pcm_f32le などの pcm_f…）
+    pub float: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -111,8 +113,9 @@ pub fn probe(path: &Path) -> Result<Probe, String> {
     if duration <= 0.0 || sample_rate == 0 || channels == 0 {
         return Err("長さ・サンプルレート・チャンネル数が読めません".into());
     }
-    let mp3 = s["codec_name"].as_str() == Some("mp3");
-    Ok(Probe { duration, sample_rate, channels, mp3 })
+    let codec = s["codec_name"].as_str().unwrap_or("");
+    let (mp3, float) = (codec == "mp3", codec.starts_with("pcm_f"));
+    Ok(Probe { duration, sample_rate, channels, mp3, float })
 }
 
 fn db_to_linear(db: f64) -> f64 {
@@ -387,10 +390,8 @@ pub fn render_master(
     }))
 }
 
-/// 原本のサンプルのピーク（dBFS）。無音なら None。
-/// 整数の原本（WAV など）は 0 を超えない。デコードすると小数になる 32bit float や AAC などは超えることがある。
-/// 小数（dbl）にしてから測る（16bit のまま測ると、-32768 を 0 dBFS をわずかに超える値として読む）。
-fn sample_peak(path: &Path) -> Result<Option<f64>, String> {
+/// 原本のサンプルのピーク（dBFS）。無音なら None。小数（dbl）にしてから測る。
+pub fn sample_peak(path: &Path) -> Result<Option<f64>, String> {
     let mut cmd = low_priority("ffmpeg");
     cmd.args(["-hide_banner", "-nostdin", "-nostats", "-i"]).arg(path).args([
         "-map",
@@ -405,8 +406,8 @@ fn sample_peak(path: &Path) -> Result<Option<f64>, String> {
     Ok(last_number(&String::from_utf8_lossy(&out.stderr), "Peak level dB:"))
 }
 
-/// 録ったままの音で下げる量（dB）。0 dBFS を超える所が無ければ 0。
-/// 超えていれば（32bit float や AAC などの原本）MP3 では割れるので、ピークが PEAK_MAX_DBTP になるまで下げる。
+/// 32bit float の原本を、録ったままの音にするときに下げる量（dB）。0 dBFS を超える所が無ければ 0。
+/// 超えていれば MP3 では割れるので、ピークが PEAK_MAX_DBTP になるまで全体を下げる。
 pub fn raw_gain(sample_peak: Option<f64>) -> f64 {
     match sample_peak {
         Some(p) if p > 0.0 => round2(PEAK_MAX_DBTP - p),
@@ -415,11 +416,13 @@ pub fn raw_gain(sample_peak: Option<f64>) -> f64 {
 }
 
 /// 原本 src から、公開ページの「Original」（録ったままの音）の MP3 を dst に作る。
-/// 頭と終わりも切らず、音量も変えない（0 dBFS を超えて割れる原本だけは raw_gain の分だけ下げる）。
+/// 頭と終わりも切らず、音量も変えない（0 dBFS を超えて割れる 32bit float の原本だけは raw_gain の分だけ下げる）。
 /// 下げた量（dB、下げなければ 0）を返す。
 pub fn render_raw(src: &Path, dst: &Path, pr: &Probe, cancelled: &dyn Fn() -> bool) -> Result<f64, String> {
-    // MP3 の原本は、デコードの仕方で 0 dBFS をわずかに超えることがあるが、元のまま出す（たいていは写すだけなので）
-    let gain = if pr.mp3 { 0.0 } else { raw_gain(sample_peak(src)?) };
+    // 0 dBFS より上の音まで録れるのは小数の PCM（32bit float）だけ。整数の原本は 0 dBFS を超えない。
+    // AAC や MP3 の原本はデコードでわずかに超えることがあるが、1 ms に満たないはみ出しで、元のファイルを
+    // 鳴らしても同じなので、下げずに元のまま出す（実録音の iPhone の AAC で +0.66 dB、いちばん長くて 0.33 ms）
+    let gain = if pr.float { raw_gain(sample_peak(src)?) } else { 0.0 };
     if cancelled() {
         return Err(CANCELLED.into());
     }
@@ -481,7 +484,7 @@ mod tests {
 
     #[test]
     fn the_chain_trims_then_limits_oversampled() {
-        let pr = Probe { duration: 60.0, sample_rate: 8000, channels: 4, mp3: false };
+        let pr = Probe { duration: 60.0, sample_rate: 8000, channels: 4, mp3: false, float: false };
         let p = keep(Overrides { trim_start: Some(1.5), trim_end: Some(2.0), ..Default::default() });
         let c = render_chain(&p, &pr, 60.0, 6.0, -0.3);
         let at = |s: &str| c.find(s).unwrap_or_else(|| panic!("{s} が無い: {c}"));
@@ -501,7 +504,7 @@ mod tests {
 
     #[test]
     fn filters_follow_the_preset() {
-        let pr = Probe { duration: 10.0, sample_rate: 96000, channels: 4, mp3: false };
+        let pr = Probe { duration: 10.0, sample_rate: 96000, channels: 4, mp3: false, float: false };
         let radio = plan::decide(profiles::get(RECEIVED).unwrap(), 10.0, &Overrides::default()).unwrap();
         let f = pre_filters(&radio, &pr, 10.0);
         assert_eq!(f[0], "aformat=channel_layouts=stereo");
