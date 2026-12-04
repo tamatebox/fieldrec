@@ -23,11 +23,12 @@ use tower_http::services::ServeDir;
 use crate::auth::{self, Verifier};
 use crate::config::Settings;
 use crate::db::{self, MasterFile, Photo, Recording};
-use crate::genres;
 use crate::mastering;
 use crate::plan::{self, Overrides};
+use crate::profiles;
 use crate::publish::{Publisher, audio_rel, photo_rel, remove_public_files};
 use crate::records::{self, MetaInput};
+use crate::sources;
 
 /// 1 回のリクエストで受ける大きさ。Cloudflare の上限（100MB）より小さくする
 pub const CHUNK_MAX: u64 = 64 * 1024 * 1024;
@@ -65,6 +66,18 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 
 fn not_found() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "見つかりません".into())
+}
+
+fn conflict(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::CONFLICT, msg.into())
+}
+
+/// 音声か位置がまだ無い録音には、マスタリングの操作をさせない
+fn refuse_waiting(rec: &Recording) -> ApiResult<()> {
+    if rec.status == db::WAITING {
+        return Err(bad("音声と位置がそろうまで、マスタリングはできません"));
+    }
+    Ok(())
 }
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -197,12 +210,20 @@ struct PhotoInput {
     h: i64,
 }
 
+/// 作成。音声と写真は、どちらか一方だけでもよい（もう一方は後から足す）
 #[derive(Deserialize)]
 struct CreateInput {
     #[serde(flatten)]
     meta: MetaInput,
-    audio: UploadRef,
     #[serde(default)]
+    audio: Option<UploadRef>,
+    #[serde(default)]
+    photos: Vec<PhotoInput>,
+}
+
+/// 写真を足す
+#[derive(Deserialize)]
+struct PhotosInput {
     photos: Vec<PhotoInput>,
 }
 
@@ -266,14 +287,18 @@ fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
-    let meta = records::validate_new(&input.meta).map_err(bad)?;
-    let audio_part = take_upload(st, &input.audio, "音声")?;
-    if input.photos.len() > records::PHOTOS_MAX {
-        return Err(bad(format!("写真は {} 枚までです", records::PHOTOS_MAX)));
-    }
-    let mut photo_parts = Vec::new();
-    for p in &input.photos {
+/// 受け取った写真 1 枚分（原本・大・小のアップロード）
+struct PhotoParts<'a> {
+    original: PathBuf,
+    large: PathBuf,
+    small: PathBuf,
+    input: &'a PhotoInput,
+}
+
+/// 写真のアップロードがそろっていて、縮小版が JPEG かを確かめる（画像は読まない）。
+fn check_photos<'a>(st: &AppState, photos: &'a [PhotoInput]) -> ApiResult<Vec<PhotoParts<'a>>> {
+    let mut out = Vec::new();
+    for p in photos {
         let original = take_upload(st, &p.original, "写真")?;
         let large = take_upload(st, &p.large, "写真")?;
         let small = take_upload(st, &p.small, "写真")?;
@@ -286,28 +311,56 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
         if !(1..=10000).contains(&p.w) || !(1..=10000).contains(&p.h) {
             return Err(bad("写真の大きさが正しくありません"));
         }
-        photo_parts.push((original, large, small, p));
+        out.push(PhotoParts { original, large, small, input: p });
     }
-    mastering::probe(&audio_part).map_err(bad)?;
+    Ok(out)
+}
+
+fn too_many_photos() -> ApiError {
+    bad(format!("写真は {} 枚までです", records::PHOTOS_MAX))
+}
+
+fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
+    let meta = records::validate_new(&input.meta).map_err(bad)?;
+    let audio_part = input.audio.as_ref().map(|a| take_upload(st, a, "音声")).transpose()?;
+    if audio_part.is_none() && input.photos.is_empty() {
+        return Err(bad("音声ファイルか写真を選んでください"));
+    }
+    if input.photos.len() > records::PHOTOS_MAX {
+        return Err(too_many_photos());
+    }
+    let photo_parts = check_photos(st, &input.photos)?;
+    if let Some(part) = &audio_part {
+        mastering::probe(part).map_err(bad)?;
+    }
 
     let mut conn = db::open(&st.settings.db_path()).map_err(internal)?;
     let (id, folder) = new_folder(st, &conn, &meta.recorded_on)?;
-    let audio_file = format!("audio{}", records::safe_ext(&input.audio.name));
-    move_file(&audio_part, &folder.join(&audio_file)).map_err(internal)?;
+    // 新しく作ったフォルダなので、同じ名前のファイルは無い
+    let (audio_file, audio_name) = match (&input.audio, &audio_part) {
+        (Some(a), Some(part)) => {
+            let file = format!("audio{}", records::safe_ext(&a.name));
+            move_file(part, &folder.join(&file)).map_err(internal)?;
+            (file, clip(&a.name, 200))
+        }
+        _ => (String::new(), String::new()),
+    };
     let mut pics = Vec::new();
-    for (i, (original, large, small, p)) in photo_parts.into_iter().enumerate() {
+    for (i, parts) in photo_parts.into_iter().enumerate() {
         let position = i as i64;
+        let p = parts.input;
         let file = format!("photo-{i}{}", records::safe_ext(&p.original.name));
-        move_file(&original, &folder.join(&file)).map_err(internal)?;
-        move_file(&large, &st.settings.public_dir.join(photo_rel(&id, position, false))).map_err(internal)?;
-        move_file(&small, &st.settings.public_dir.join(photo_rel(&id, position, true))).map_err(internal)?;
+        move_file(&parts.original, &folder.join(&file)).map_err(internal)?;
+        move_public_photo(st, &id, position, &parts)?;
         pics.push(Photo { position, file, name: clip(&p.original.name, 200), width: p.w, height: p.h });
     }
     let now = db::now();
+    // 音声と位置がそろっていれば、すぐに処理する。足りなければ、そろうまで待つ
+    let ready = !audio_file.is_empty() && meta.lat.is_some() && meta.lon.is_some();
     let rec = Recording {
         id: id.clone(),
         title: meta.title,
-        genre: meta.genre,
+        sources: meta.sources,
         details: meta.details,
         tags: meta.tags,
         note: meta.note,
@@ -316,10 +369,10 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
         place: meta.place,
         recorded_on: meta.recorded_on,
         audio_file,
-        audio_name: clip(&input.audio.name, 200),
+        audio_name,
         duration: None,
         mastering: json!({}),
-        status: db::PROCESSING.into(),
+        status: (if ready { db::PROCESSING } else { db::WAITING }).into(),
         error: String::new(),
         created_at: now,
         updated_at: now,
@@ -331,8 +384,17 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
     };
     db::insert(&mut conn, &rec, &pics).map_err(internal)?;
     records::write_meta_json(&folder, &rec, &pics).map_err(internal)?;
-    let _ = st.jobs.send(id.clone());
-    Ok(json!({ "id": id }))
+    if ready {
+        let _ = st.jobs.send(id.clone());
+    }
+    Ok(admin_view(&rec, &pics))
+}
+
+/// 写真の縮小版 2 つを公開ディレクトリに置く（原本ではないので、前のものがあれば置き換わる）。
+fn move_public_photo(st: &AppState, id: &str, position: i64, parts: &PhotoParts) -> ApiResult<()> {
+    move_file(&parts.large, &st.settings.public_dir.join(photo_rel(id, position, false)))
+        .map_err(internal)?;
+    move_file(&parts.small, &st.settings.public_dir.join(photo_rel(id, position, true))).map_err(internal)
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
@@ -347,11 +409,12 @@ async fn create_recording(State(st): State<AppState>, body: axum::body::Bytes) -
 
 /// 管理画面に返す形。公開ファイルは /admin/preview/ から見られる。
 /// mastering は公開中の MP3 を作ったときの受領書（やり直し中なら前のもの）。
+/// recommended は保存した分類と種類から決めたおすすめの型（plan.profile が無ければ、これで作る）。
 fn admin_view(rec: &Recording, pics: &[Photo]) -> Value {
-    let preset = genres::get(&rec.genre).map(|g| g.preset);
     json!({
-        "id": rec.id, "title": rec.title, "genre": rec.genre, "details": rec.details,
+        "id": rec.id, "title": rec.title, "sources": rec.sources, "details": rec.details,
         "tags": rec.tags, "note": rec.note, "lat": rec.lat, "lon": rec.lon, "place": rec.place,
+        // waiting は音声か位置がまだ無い（original と lat が null かで、どちらかが分かる）
         "recorded_on": rec.recorded_on, "status": rec.status, "error": rec.error,
         "duration": rec.duration, "audio_name": rec.audio_name,
         "rev": rec.rev,
@@ -359,11 +422,11 @@ fn admin_view(rec: &Recording, pics: &[Photo]) -> Value {
         "gain_db": rec.mastering.get("gain_db"),
         "mastering": rec.mastering,
         "plan": rec.plan,
-        "defaults": preset.map(|p| json!({"target_lufs": p.target_lufs, "max_limit_db": p.max_limit_db})),
+        "recommended": profiles::recommend(&rec.sources, &rec.details).key,
         // 作り直すと同じ名前のファイルが置き換わるので、rev を付けて前のものを聴かないようにする
         "preview_audio": rec.published_rev.map(|r| format!("preview/{}?v={r}", audio_rel(&rec.id))),
-        // ダウンロード（/admin/originals/ は原本のフォルダ）
-        "original": format!("originals/{}/{}", rec.id, rec.audio_file),
+        // ダウンロード（/admin/originals/ は原本のフォルダ）。音声がまだ無ければ null
+        "original": rec.has_audio().then(|| format!("originals/{}/{}", rec.id, rec.audio_file)),
         "masters": rec.masters.iter().map(|m| json!({
             "file": m.file, "name": m.name, "uploaded_at": m.uploaded_at,
             "url": format!("originals/{}/{}", rec.id, m.file),
@@ -402,17 +465,21 @@ async fn update_recording(
     let out = blocking(move || {
         let conn = db::open(&st.settings.db_path()).map_err(internal)?;
         let mut rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        // 使う型が変わるならやり直す。待ちの録音は save_meta が待ちのままにする（積んでも処理は何もしない）。
+        // 読んだときは待ちでも、書くまでに音声が付いて処理が始まっていれば、やり直しになる
         let remaster = records::apply_patch(&mut rec, &input).map_err(bad)?;
         // 状態は読んだ値を書き戻さない（その間にワーカーが書いた ready や failed を消さないように）
         db::save_meta(&conn, &rec, remaster).map_err(internal)?;
+        // 位置を足して音声とそろったら、処理に回す
+        let started = db::start_if_ready(&conn, &id).map_err(internal)?;
         let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
         let pics = db::photos(&conn, &id).map_err(internal)?;
         drop(conn);
         records::write_meta_json(&st.settings.originals_dir.join(&id), &rec, &pics).map_err(internal)?;
-        if remaster {
+        if remaster || started {
             let _ = st.jobs.send(id.clone());
         }
-        // ジャンルを変えてマスタリングし直す間も、前の MP3 で公開を続ける
+        // 使う型が変わってマスタリングし直す間も、前の MP3 で公開を続ける
         st.publisher.rebuild();
         Ok(admin_view(&rec, &pics))
     })
@@ -467,17 +534,18 @@ async fn put_plan(
     let out = blocking(move || {
         let conn = db::open(&st.settings.db_path()).map_err(internal)?;
         let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        refuse_waiting(&rec)?;
         if input.plan.use_master && rec.masters.is_empty() {
             return Err(bad("自分のマスターがまだありません"));
         }
         // 原本の長さが分かっていれば、切る長さをここで確かめる（分かっていなければ処理のときに確かめる）
-        if let (Some(a), Some(g)) = (&rec.analysis, genres::get(&rec.genre)) {
-            plan::decide(&g.preset, a.duration, &input.plan).map_err(bad)?;
+        if let Some(a) = &rec.analysis {
+            plan::decide(profiles::recommend(&rec.sources, &rec.details), a.duration, &input.plan)
+                .map_err(bad)?;
         }
         if !db::set_plan(&conn, &id, input.rev, &input.plan).map_err(internal)? {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "ほかの画面か処理で変わっていました。「直す」を押し直してから保存してください".into(),
+            return Err(conflict(
+                "ほかの画面か処理で変わっていました。「編集」を押し直してから保存してください",
             ));
         }
         let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
@@ -489,6 +557,28 @@ async fn put_plan(
     })
     .await?;
     Ok(Json(out))
+}
+
+/// path に空のファイルを新しく作って、名前を押さえる。既にあれば false（既にあるファイルには触らない）。
+fn claim(path: &Path) -> std::io::Result<bool> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// 後から足す音声の名前を押さえる。audio.<拡張子> が既にあれば（同時に足された、途中で失敗したなど）、
+/// audio-<n>.<拡張子> にする。
+fn claim_audio(folder: &Path, ext: &str) -> std::io::Result<(String, PathBuf)> {
+    for n in 0..10000 {
+        let file = if n == 0 { format!("audio{ext}") } else { format!("audio-{n}{ext}") };
+        let path = folder.join(&file);
+        if claim(&path)? {
+            return Ok((file, path));
+        }
+    }
+    Err(std::io::Error::other("空いている名前がありません"))
 }
 
 /// 自分のマスターの名前を、既にあるファイルを上書きせずに押さえる（空のファイルを create_new で作る）。
@@ -506,10 +596,8 @@ fn claim_master(folder: &Path, ext: &str) -> std::io::Result<(String, PathBuf)> 
     for n in last + 1..last + 10000 {
         let file = format!("master-{n}{ext}");
         let path = folder.join(&file);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok((file, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        if claim(&path)? {
+            return Ok((file, path));
         }
     }
     Err(std::io::Error::other("空いている名前がありません"))
@@ -542,7 +630,7 @@ async fn upload_master(
         let part = take_upload(&st, &input, "マスター")?;
         mastering::probe(&part).map_err(bad)?;
         let conn = db::open(&st.settings.db_path()).map_err(internal)?;
-        db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        refuse_waiting(&db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?)?;
         let folder = st.settings.originals_dir.join(&id);
         let (file, path) = claim_master(&folder, &records::safe_ext(&input.name)).map_err(internal)?;
         if let Err(e) = move_into_claimed(&part, &path) {
@@ -565,13 +653,121 @@ async fn upload_master(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
+/// 音声の無い録音に、原本の音声を付ける（写真から先に登録した録音）。位置もあれば処理に回す。
+/// 差し替えはしない（もう付いていれば 409。消して足し直す）。
+async fn add_audio(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    if !records::is_id(&id) {
+        return Err(not_found());
+    }
+    let input: UploadRef = parse_json(&body)?;
+    let out = blocking(move || {
+        let part = take_upload(&st, &input, "音声")?;
+        mastering::probe(&part).map_err(bad)?;
+        let conn = db::open(&st.settings.db_path()).map_err(internal)?;
+        if db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?.has_audio() {
+            return Err(conflict("音声はもう付いています（差し替えるときは、消して足し直してください）"));
+        }
+        let folder = st.settings.originals_dir.join(&id);
+        let (file, path) = claim_audio(&folder, &records::safe_ext(&input.name)).map_err(internal)?;
+        if let Err(e) = move_into_claimed(&part, &path) {
+            // 押さえただけの空のファイル（原本ではない）を片付ける
+            let _ = std::fs::remove_file(&path);
+            return Err(internal(e));
+        }
+        if !db::set_audio(&conn, &id, &file, &clip(&input.name, 200)).map_err(internal)? {
+            // 同時に別の音声が付いた。移したファイルは原本なので消さずに残す（meta.json には載らない）
+            return Err(conflict("音声はもう付いています（差し替えるときは、消して足し直してください）"));
+        }
+        let started = db::start_if_ready(&conn, &id).map_err(internal)?;
+        let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        let pics = db::photos(&conn, &id).map_err(internal)?;
+        drop(conn);
+        records::write_meta_json(&folder, &rec, &pics).map_err(internal)?;
+        if started {
+            let _ = st.jobs.send(id.clone());
+        }
+        Ok(admin_view(&rec, &pics))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
+/// 写真を足す（音声から先に登録した録音や、公開中の録音にも）。並びは今ある写真の後ろ。
+/// 同じ録音に同時に足しても並びがぶつからないよう、DB の書き込みロックを取ってから番号を決める。
+async fn add_photos(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    if !records::is_id(&id) {
+        return Err(not_found());
+    }
+    let input: PhotosInput = parse_json(&body)?;
+    if input.photos.is_empty() {
+        return Err(bad("写真を選んでください"));
+    }
+    if input.photos.len() > records::PHOTOS_MAX {
+        return Err(too_many_photos());
+    }
+    let out = blocking(move || {
+        let mut conn = db::open(&st.settings.db_path()).map_err(internal)?;
+        let folder = st.settings.originals_dir.join(&id);
+        let tx =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        db::get(&tx, &id).map_err(internal)?.ok_or_else(not_found)?;
+        let existing = db::photos(&tx, &id).map_err(internal)?;
+        if existing.len() + input.photos.len() > records::PHOTOS_MAX {
+            return Err(too_many_photos());
+        }
+        let parts = check_photos(&st, &input.photos)?;
+        let mut position = existing.iter().map(|p| p.position).max().map_or(0, |m| m + 1);
+        for part in &parts {
+            let p = part.input;
+            let ext = records::safe_ext(&p.original.name);
+            // 原本の名前は既にあるファイルを避ける（前に途中で失敗して残ったものなど）。番号は飛んでもよい
+            let (file, path) = loop {
+                let file = format!("photo-{position}{ext}");
+                let path = folder.join(&file);
+                if claim(&path).map_err(internal)? {
+                    break (file, path);
+                }
+                position += 1;
+            };
+            if let Err(e) = move_into_claimed(&part.original, &path) {
+                let _ = std::fs::remove_file(&path);
+                return Err(internal(e));
+            }
+            move_public_photo(&st, &id, position, part)?;
+            let photo = Photo { position, file, name: clip(&p.original.name, 200), width: p.w, height: p.h };
+            db::insert_photo(&tx, &id, &photo).map_err(internal)?;
+            position += 1;
+        }
+        tx.commit().map_err(internal)?;
+        let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        let pics = db::photos(&conn, &id).map_err(internal)?;
+        drop(conn);
+        records::write_meta_json(&folder, &rec, &pics).map_err(internal)?;
+        // 公開中なら、公開の一覧に写真を足す
+        if rec.published_rev.is_some() {
+            st.publisher.rebuild();
+        }
+        Ok(admin_view(&rec, &pics))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
 async fn retry_recording(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<StatusCode> {
     if !records::is_id(&id) {
         return Err(not_found());
     }
     blocking(move || {
         let conn = db::open(&st.settings.db_path()).map_err(internal)?;
-        db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        refuse_waiting(&db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?)?;
         // もう処理中なら積まない（同じ処理を 2 回しない）
         if db::requeue(&conn, &id).map_err(internal)? {
             let _ = st.jobs.send(id);
@@ -611,7 +807,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/", get(|| async { asset("text/html; charset=utf-8", ADMIN_HTML) }))
         .route("/admin/admin.js", get(|| async { asset("text/javascript; charset=utf-8", ADMIN_JS) }))
         .route("/admin/admin.css", get(|| async { asset("text/css; charset=utf-8", ADMIN_CSS) }))
-        .route("/admin/api/genres", get(|| async { Json(genres::definitions()) }))
+        .route("/admin/api/definitions", get(|| async { Json(sources::definitions()) }))
         .route(
             "/admin/api/uploads/{uid}",
             get(upload_status).put(upload_chunk).layer(DefaultBodyLimit::disable()),
@@ -621,6 +817,8 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/recordings/{id}/retry", axum::routing::post(retry_recording))
         .route("/admin/api/recordings/{id}/plan", axum::routing::put(put_plan))
         .route("/admin/api/recordings/{id}/masters", axum::routing::post(upload_master))
+        .route("/admin/api/recordings/{id}/audio", axum::routing::post(add_audio))
+        .route("/admin/api/recordings/{id}/photos", axum::routing::post(add_photos))
         .nest_service("/admin/preview", preview)
         .nest_service("/admin/originals", originals)
         .route_layer(middleware::map_response(no_store))
@@ -658,6 +856,18 @@ mod tests {
     }
 
     #[test]
+    fn added_audio_never_takes_an_existing_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        assert_eq!(claim_audio(folder, ".wav").unwrap().0, "audio.wav");
+        // 既にある audio.wav（前に押さえたもの・原本）には触らず、次の名前にする
+        std::fs::write(folder.join("audio.wav"), b"original").unwrap();
+        assert_eq!(claim_audio(folder, ".wav").unwrap().0, "audio-1.wav");
+        assert_eq!(claim_audio(folder, ".flac").unwrap().0, "audio.flac");
+        assert_eq!(std::fs::read(folder.join("audio.wav")).unwrap(), b"original");
+    }
+
+    #[test]
     fn an_id_already_in_use_is_not_claimed() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("t.sqlite3");
@@ -675,8 +885,8 @@ mod tests {
 
         // DB に行がある ID も使わない（フォルダが無くても）
         conn.execute(
-            "INSERT INTO recordings (id, title, genre, lat, lon, recorded_on, audio_file, status, created_at, updated_at)
-             VALUES ('20261215-bbbbbb', 't', 'nature', 0, 0, '2026-12-15', 'audio.wav', 'ready', 0, 0)",
+            "INSERT INTO recordings (id, title, recorded_on, status, created_at, updated_at)
+             VALUES ('20261215-bbbbbb', 't', '2026-12-15', 'waiting', 0, 0)",
             [],
         )
         .unwrap();

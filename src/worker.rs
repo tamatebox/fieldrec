@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use crate::analysis;
 use crate::config::Settings;
 use crate::db::{self, Recording};
-use crate::genres;
 use crate::mastering::{self, CANCELLED};
 use crate::plan;
+use crate::profiles;
 use crate::publish::{Publisher, audio_rel};
 
 pub fn start(settings: Arc<Settings>, publisher: Arc<Publisher>) -> (Sender<String>, JoinHandle<()>) {
@@ -54,7 +54,10 @@ fn master_original(
     tmp: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(f64, Value), String> {
-    let genre = genres::get(&rec.genre).ok_or("ジャンルが不明です")?;
+    // 待ちの録音は処理に回らない（db::start_if_ready）。念のため、音声の無いものは作らない
+    if !rec.has_audio() {
+        return Err("音声がまだありません".into());
+    }
     let src = settings.originals_dir.join(&rec.id).join(&rec.audio_file);
     let pr = mastering::probe(&src)?;
     let analysis = match &rec.analysis {
@@ -69,9 +72,9 @@ fn master_original(
     if cancelled() {
         return Err(CANCELLED.into());
     }
-    let plan = plan::decide(&genre.preset, analysis.duration, &rec.plan)?;
+    let plan = plan::decide(profiles::recommend(&rec.sources, &rec.details), analysis.duration, &rec.plan)?;
     let mut receipt = mastering::render(&src, tmp, &plan, &pr, analysis.duration, cancelled)?;
-    let suggestion = if genre.preset.find_handling_noise { plan::suggest(&analysis) } else { None };
+    let suggestion = if plan.profile.preset.find_handling_noise { plan::suggest(&analysis) } else { None };
     receipt["suggestion"] = json!(suggestion);
     let length = analysis.duration - plan.trim_start - plan.trim_end;
     let duration = receipt["output"]["duration"].as_f64().unwrap_or(length);

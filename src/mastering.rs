@@ -378,13 +378,13 @@ pub fn render_master(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genres;
     use crate::plan::{self, Overrides};
+    use crate::profiles::{self, KEEP, RECEIVED};
 
     const STDERR: &str = "[Parsed_ebur128_0 @ 0x1] Summary:\n\n  Integrated loudness:\n    I:         -41.7 LUFS\n    Threshold: -51.7 LUFS\n\n  Loudness range:\n    LRA:         3.4 LU\n    Threshold: -64.9 LUFS\n    LRA low:   -48.6 LUFS\n    LRA high:  -48.5 LUFS\n[Parsed_astats_2 @ 0x2] Overall\n[Parsed_astats_2 @ 0x2] Peak level dB: -21.117868\n[Parsed_astats_2 @ 0x2] Number of samples: 11520000\n";
 
-    fn nature(ov: Overrides) -> Plan {
-        plan::decide(&genres::get("nature").unwrap().preset, 60.0, &ov).unwrap()
+    fn keep(ov: Overrides) -> Plan {
+        plan::decide(profiles::get(KEEP).unwrap(), 60.0, &ov).unwrap()
     }
 
     #[test]
@@ -400,28 +400,28 @@ mod tests {
             parse_measure("    I:         -70.0 LUFS\n    LRA:         0.0 LU\n[x] Peak level dB: -inf\n")
                 .unwrap();
         assert_eq!((l.i, l.tp), (None, None));
-        assert_eq!(compute_gain(&l, &nature(Overrides::default())), (0.0, 0.0));
+        assert_eq!(compute_gain(&l, &keep(Overrides::default())), (0.0, 0.0));
     }
 
     #[test]
     fn gain_is_capped() {
-        let p = nature(Overrides::default());
+        let p = keep(Overrides::default());
         let m = |i: f64, tp: f64| Loudness { i: Some(i), tp: Some(tp), ..Default::default() };
         // 目標 -20：-30 なら +10。ピーク -5 なら、リミッターは -5+10-(-1.5) = 6.5 dB 削る見込み
         assert_eq!(compute_gain(&m(-30.0, -5.0), &p), (10.0, 6.5));
         assert_eq!(compute_gain(&m(-60.0, -30.0), &p).0, 24.0);
         assert_eq!(compute_gain(&m(-5.0, 0.0), &p), (-15.0, 0.0));
         // 削ってよい量が 0 なら、リニアで届くところ（天井 - ピーク）まで
-        let linear = nature(Overrides { max_limit_db: Some(0.0), ..Default::default() });
+        let linear = keep(Overrides { max_limit_db: Some(0.0), ..Default::default() });
         assert_eq!(compute_gain(&m(-30.0, -5.0), &linear), (3.5, 0.0));
-        let some = nature(Overrides { max_limit_db: Some(4.0), ..Default::default() });
+        let some = keep(Overrides { max_limit_db: Some(4.0), ..Default::default() });
         assert_eq!(compute_gain(&m(-30.0, -5.0), &some), (7.5, 4.0));
     }
 
     #[test]
     fn the_chain_trims_then_limits_oversampled() {
         let pr = Probe { duration: 60.0, sample_rate: 8000, channels: 4, mp3: false };
-        let p = nature(Overrides { trim_start: Some(1.5), trim_end: Some(2.0), ..Default::default() });
+        let p = keep(Overrides { trim_start: Some(1.5), trim_end: Some(2.0), ..Default::default() });
         let c = render_chain(&p, &pr, 60.0, 6.0, -0.3);
         let at = |s: &str| c.find(s).unwrap_or_else(|| panic!("{s} が無い: {c}"));
         assert!(
@@ -434,23 +434,21 @@ mod tests {
         // フェードは切った後の長さ（56.5 秒）に合わせる
         assert!(c.ends_with("afade=t=in:st=0:d=0.5,afade=t=out:st=55.500:d=1"), "{c}");
         // 短い録音にはフェードを付けない。補正が無ければ後ろの volume も無い
-        let short = render_chain(&nature(Overrides::default()), &pr, 3.0, 0.0, 0.0);
+        let short = render_chain(&keep(Overrides::default()), &pr, 3.0, 0.0, 0.0);
         assert!(!short.contains("afade") && short.matches("volume=").count() == 1, "{short}");
     }
 
     #[test]
     fn filters_follow_the_preset() {
         let pr = Probe { duration: 10.0, sample_rate: 96000, channels: 4, mp3: false };
-        let radio = plan::decide(&genres::get("radio").unwrap().preset, 10.0, &Overrides::default()).unwrap();
+        let radio = plan::decide(profiles::get(RECEIVED).unwrap(), 10.0, &Overrides::default()).unwrap();
         let f = pre_filters(&radio, &pr, 10.0);
         assert_eq!(f[0], "aformat=channel_layouts=stereo");
         assert!(f.iter().any(|x| x.starts_with("highpass=f=80")));
         assert!(f.iter().any(|x| x.starts_with("lowpass=f=12000")));
         assert!(f.iter().any(|x| x.starts_with("acompressor=")));
         assert!(
-            !pre_filters(&nature(Overrides::default()), &pr, 10.0)
-                .iter()
-                .any(|x| x.starts_with("acompressor"))
+            !pre_filters(&keep(Overrides::default()), &pr, 10.0).iter().any(|x| x.starts_with("acompressor"))
         );
         assert_eq!(output_sample_rate(&pr), 48000);
     }

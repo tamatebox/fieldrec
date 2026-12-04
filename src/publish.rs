@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::config::Settings;
 use crate::db::{self, Photo, Recording};
-use crate::genres;
+use crate::sources;
 
 /// 公開ページの HTML・JS・CSS。バイナリに埋め込み、公開ディレクトリに書き出す。
 const PUBLIC_ASSETS: &[(&str, &str)] = &[
@@ -55,7 +55,7 @@ pub fn feature(rec: &Recording, pics: &[Photo]) -> Value {
         "properties": {
             "id": rec.id,
             "title": rec.title,
-            "genre": rec.genre,
+            "sources": rec.sources,
             "details": rec.details,
             "tags": rec.tags,
             "note": rec.note,
@@ -73,7 +73,7 @@ pub fn feature(rec: &Recording, pics: &[Photo]) -> Value {
     })
 }
 
-/// 公開中（一度でも MP3 ができた）録音の一覧と、ジャンルの定義を書き出す。件数を返す。
+/// 公開中（一度でも MP3 ができた）録音の一覧と、分類と項目の定義を書き出す。件数を返す。
 /// マスタリングし直している間も、前の MP3 で一覧に残す。
 pub fn write_index(settings: &Settings) -> Result<usize, String> {
     let conn = db::open(&settings.db_path()).map_err(|e| e.to_string())?;
@@ -86,7 +86,7 @@ pub fn write_index(settings: &Settings) -> Result<usize, String> {
     let data = settings.public_dir.join("data");
     let index = json!({ "type": "FeatureCollection", "features": features });
     write_atomic(&data.join("recordings.json"), index.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    write_atomic(&data.join("genres.json"), genres::definitions().to_string().as_bytes())
+    write_atomic(&data.join("definitions.json"), sources::definitions().to_string().as_bytes())
         .map_err(|e| e.to_string())?;
     Ok(recs.len())
 }

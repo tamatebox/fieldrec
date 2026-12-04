@@ -37,7 +37,7 @@ Each agent's model and effort live in its frontmatter (`.claude/agents/`): pass 
    - A renamed route, JSON field or `FIELDREC_*` variable is changed on both sides of the string
      boundary (archmap section below)
    - A changed preset or filter chain: the e2e loudness checks still pass, the README table
-     matches `src/genres.rs`, and the owner gets a before/after file to listen to
+     matches `src/profiles.rs`, and the owner gets a before/after file to listen to
 4. **Review** once the change is final — with `code-reviewer`. Hand it the requirement and
    acceptance criteria verbatim (a scratchpad file when long); the change as a file
    (`git diff HEAD -- <paths>` written to the scratchpad) plus every untracked file you touched,
@@ -91,9 +91,9 @@ that reaches past one file, `query` the target and `impact` what you will change
 `file:line`s it names; after the change, `check`. It sees Rust and JavaScript imports only. Names
 that cross a boundary as strings are invisible to it — grep them: the `/admin/api/...` routes and
 the `/admin/preview/`, `/admin/originals/` paths (`src/web.rs` ↔ `web/admin/admin.js`), the JSON
-fields of `admin_view`, `CreateInput`, `MetaInput`, `PlanInput` and `plan::Overrides`, and the
+fields of `admin_view`, `CreateInput`, `PhotosInput`, `MetaInput`, `PlanInput` and `plan::Overrides`, and the
 mastering receipt written by `mastering::render`, `render_master` and `worker.rs` (↔ `admin.js`),
-of `publish::feature` and `genres::definitions` (↔ `web/public/app.js` and `admin.js`), the public
+of `publish::feature` and `sources::definitions` (↔ `web/public/app.js` and `admin.js`), the public
 file paths (`publish::audio_rel`, `photo_rel`), and the `FIELDREC_*`
 variables (`src/config.rs` ↔ README.md, `Dockerfile`, `compose.example.yaml`, `.env.example`,
 `scripts/ui-check.sh`).

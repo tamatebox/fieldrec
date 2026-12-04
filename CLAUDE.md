@@ -1,9 +1,10 @@
 # fieldrec
 
-A field-recording archive. The owner uploads recordings (nature, music/festival, radio) with
-photos, genre choices, tags and a place; the server masters each one by fixed rules into MP3; anyone
-browses them on a globe and listens. One Rust binary plus ffmpeg serves both the admin and the public
-page, behind a Cloudflare Tunnel. What was decided and why, and what is still open: `README.md`.
+A field-recording archive. The owner uploads recordings with photos, sound sources (Krause's
+biophony, geophony, anthrophony, plus radio), field choices, tags and a place; the server masters
+each one into MP3 by the rules of a mastering profile; anyone browses them on a globe and listens.
+One Rust binary plus ffmpeg serves both the admin and the public page, behind a Cloudflare Tunnel.
+What was decided and why, and what is still open: `README.md`.
 A deployment's own details (owner, hosts, paths, tickets) live in a gitignored `CLAUDE.local.md`.
 
 ## Never
@@ -32,10 +33,11 @@ A deployment's own details (owner, hosts, paths, tickets) live in a gitignored `
 - Lightness is a requirement (idle RSS is a few MB). Ask before adding a dependency, a thread pool
   or a resident process. Blocking work goes to `spawn_blocking` or the worker thread; ffmpeg runs
   under `nice`
-- Genre choices and the per-genre mastering presets live only in `src/genres.rs`; both screens read
-  the choices as JSON. The steps shared by every genre and their thresholds live in
+- Sound sources and their fields live only in `src/sources.rs`; mastering profiles and the
+  recommended profile only in `src/profiles.rs`. Both screens read them as JSON. The steps shared by
+  every profile and their thresholds live in
   `src/analysis.rs` (measure), `src/plan.rs` (decide) and `src/mastering.rs` (render, verify). When a
-  preset or a shared step changes, update the table and the steps in README.md
+  profile or a shared step changes, update the table and the steps in README.md
 - Routes, JSON fields and `FIELDREC_*` variables cross Rust ↔ JS ↔ docs as strings: change every
   side and grep for the old name (list: `.claude/rules/development-workflow.md`, archmap section)
 - How a mastered file sounds is the owner's call: after changing a preset or filter, hand the owner

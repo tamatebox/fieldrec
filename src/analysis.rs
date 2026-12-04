@@ -110,7 +110,7 @@ fn frames_from(mut r: impl Read, frame: usize) -> std::io::Result<(Vec<f64>, u64
 }
 
 /// 原本を測る。3 チャンネル以上は、マスタリングと同じくステレオにまとめてから測る。
-/// 録音の長さもここで決める（デコードした長さ。ジャンルにかかわらず測る）。
+/// 録音の長さもここで決める（デコードした長さ。型にかかわらず測る）。
 pub fn analyze(src: &Path, pr: &Probe) -> Result<Analysis, String> {
     let mut filters = Vec::new();
     if pr.channels > 2 {

@@ -35,14 +35,14 @@ lint, install or write a file. Bash could do all of these, so this holds by inst
   `scripts/ui_check.py`). Open README.md where the change turns on a decision recorded there
 - A name the diff changes or removes is searched for across the whole repository. Routes, JSON
   fields, file paths under the public directory and `FIELDREC_*` variables cross Rust ↔ JS ↔ docs
-  as strings: `src/web.rs`, `src/publish.rs`, `src/genres.rs` ↔ `web/admin/admin.js`,
+  as strings: `src/web.rs`, `src/publish.rs`, `src/sources.rs` ↔ `web/admin/admin.js`,
   `web/public/app.js`; variables also in README.md, `Dockerfile`, `compose.example.yaml`,
   `.env.example`, `scripts/ui-check.sh`
 - With archmap present, `query` what changed and `impact` it yourself; it sees no string
   boundary above. Without it, say so and search
 - Judge each acceptance criterion; the logic at its boundaries (empty file, zero photos, silence,
   a chunk cut off mid-body, a repeated or wrong offset, two requests at once, a recording deleted
-  or re-genred while the worker masters it, upload/originals/public on different filesystems);
+  or re-profiled while the worker masters it, upload/originals/public on different filesystems);
   behaviour the change breaks elsewhere; edits outside the requirement; fit with CLAUDE.md. In
   this repo, also:
   - **Originals**: nothing modifies, truncates or deletes an uploaded original; deletion moves the
@@ -56,7 +56,7 @@ lint, install or write a file. Bash could do all of these, so this holds by inst
   - **Lightness**: no work per public view beyond returning a file, no image decoding
     on the server, no new resident thread pool or process, blocking work off the async runtime
     (`spawn_blocking` or the worker), ffmpeg under `nice`
-  - **Mastering**: presets only in `src/genres.rs` and matching the README table; each ffmpeg
+  - **Mastering**: presets only in `src/profiles.rs` and matching the README table; each ffmpeg
     filter option exists and means what the code assumes; the gain cap and the silence case hold
   - **Public page**: no audio download link; recording text reaches the DOM through text nodes,
     never `innerHTML`; `replaceChildren` never receives `null`

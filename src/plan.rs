@@ -1,5 +1,6 @@
-//! 録音ごとの処理を決める（純粋な関数）。ジャンルの既定（genres.rs）に管理画面での上書き（Overrides）を
-//! 重ね、測った値（analysis.rs）から頭と終わりを切る候補を出す。ここでは何も測らず、何も作らない。
+//! 録音ごとの処理を決める（純粋な関数）。マスタリングの型（profiles.rs。選んでいなければおすすめの型）の
+//! 既定に管理画面での上書き（Overrides）を重ね、測った値（analysis.rs）から頭と終わりを切る候補を出す。
+//! ここでは何も測らず、何も作らない。
 //!
 //! 頭と終わりは、今は候補を出すだけで、自動では切らない。実録音 41 本で試したところ、風や低い音が
 //! 続く録音でも条件を満たしてしまうものがあった（2026-12-04）。切るかどうかは聴いて決める。
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::analysis::{Analysis, EDGE_S, FRAME_S};
-use crate::genres::{Comp, Preset};
+use crate::profiles::{self, Comp, Profile};
 
 /// 切る候補の余白（秒）。最後の山の後ろ（終わりは最初の山の前）にこれだけ足す
 pub const TRIM_MARGIN: f64 = 0.3;
@@ -29,13 +30,16 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// 管理画面での上書き。None はジャンルの既定に従う。trim の 0 は「切らない」。
+/// 管理画面での上書き。None は型の既定に従う。trim の 0 は「切らない」。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Overrides {
     /// 原本からではなく、いちばん新しい自分のマスターから MP3 を作る（音には手を入れない）
     #[serde(skip_serializing_if = "is_false")]
     pub use_master: bool,
+    /// マスタリングの型（profiles.rs のキー）。None はおすすめの型（分類を直すと、おすすめに合わせて変わる）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// 頭を切る長さ（秒）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trim_start: Option<f64>,
@@ -53,6 +57,9 @@ pub struct Overrides {
 impl Overrides {
     /// 範囲の検査。録音の長さとの比べは decide が行う（長さは測ってから分かる）。
     pub fn validate(&self) -> Result<(), String> {
+        if self.profile.as_deref().is_some_and(|p| profiles::get(p).is_none()) {
+            return Err("マスタリングの型にありません".into());
+        }
         let finite = |x: Option<f64>| x.is_none_or(f64::is_finite);
         if ![self.trim_start, self.trim_end, self.target_lufs, self.max_limit_db].into_iter().all(finite) {
             return Err("数で入れてください".into());
@@ -76,6 +83,7 @@ impl Overrides {
 /// 実際に使う値。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
+    pub profile: &'static Profile,
     pub trim_start: f64,
     pub trim_end: f64,
     pub highpass_hz: u32,
@@ -89,6 +97,7 @@ pub struct Plan {
 impl Plan {
     pub fn to_json(&self) -> Value {
         json!({
+            "profile": self.profile.key,
             "trim_start": self.trim_start,
             "trim_end": self.trim_end,
             "highpass_hz": self.highpass_hz,
@@ -101,9 +110,16 @@ impl Plan {
     }
 }
 
-/// ジャンルの既定に上書きを重ねる。duration は原本の長さ（秒）。
-pub fn decide(preset: &Preset, duration: f64, ov: &Overrides) -> Result<Plan, String> {
+/// 使う型：上書きで選んだ型、選んでいなければおすすめの型。
+pub fn choose(recommended: &'static Profile, ov: &Overrides) -> &'static Profile {
+    ov.profile.as_deref().and_then(profiles::get).unwrap_or(recommended)
+}
+
+/// 型の既定に上書きを重ねる。recommended はおすすめの型（profiles::recommend）、duration は原本の長さ（秒）。
+pub fn decide(recommended: &'static Profile, duration: f64, ov: &Overrides) -> Result<Plan, String> {
     ov.validate()?;
+    let profile = choose(recommended, ov);
+    let preset = &profile.preset;
     let trim_start = ov.trim_start.unwrap_or(0.0);
     let trim_end = ov.trim_end.unwrap_or(0.0);
     // 切らないときは比べない（1 秒より短い録音も、切らなければそのまま作る）
@@ -113,6 +129,7 @@ pub fn decide(preset: &Preset, duration: f64, ov: &Overrides) -> Result<Plan, St
         ));
     }
     Ok(Plan {
+        profile,
         trim_start,
         trim_end,
         highpass_hz: preset.highpass_hz,
@@ -203,33 +220,42 @@ pub fn suggest(a: &Analysis) -> Option<Suggestion> {
 mod tests {
     use super::*;
     use crate::analysis::VERSION;
-    use crate::genres;
+    use crate::profiles::{EVEN, KEEP, RECEIVED};
 
     fn analysis(duration: f64, head: &[f64], tail: &[f64], mid: u32) -> Analysis {
         Analysis { version: VERSION, duration, head: head.to_vec(), tail: tail.to_vec(), mid }
     }
 
     #[test]
-    fn defaults_come_from_the_genre_and_overrides_win() {
-        let nature = genres::get("nature").unwrap().preset;
-        let p = decide(&nature, 120.0, &Overrides::default()).unwrap();
+    fn defaults_come_from_the_profile_and_overrides_win() {
+        let keep = profiles::get(KEEP).unwrap();
+        let p = decide(keep, 120.0, &Overrides::default()).unwrap();
         assert_eq!((p.trim_start, p.trim_end, p.target_lufs, p.max_limit_db), (0.0, 0.0, -20.0, None));
-        assert_eq!(p.highpass_hz, nature.highpass_hz);
+        assert_eq!((p.profile.key, p.highpass_hz), (KEEP, keep.preset.highpass_hz));
         let ov = Overrides {
             use_master: false,
+            profile: None,
             trim_start: Some(1.3),
             trim_end: Some(2.0),
             target_lufs: Some(-24.0),
             max_limit_db: Some(3.0),
         };
-        let p = decide(&nature, 120.0, &ov).unwrap();
+        let p = decide(keep, 120.0, &ov).unwrap();
         assert_eq!((p.trim_start, p.trim_end, p.target_lufs, p.max_limit_db), (1.3, 2.0, -24.0, Some(3.0)));
+        // 型を選べば、おすすめの型ではなくそちらの既定。目標の上書きは型を変えても勝つ
+        let p = decide(keep, 120.0, &Overrides { profile: Some(EVEN.into()), ..Default::default() }).unwrap();
+        assert_eq!((p.profile.key, p.target_lufs, p.comp.is_some()), (EVEN, -16.0, true));
+        let ov = Overrides { profile: Some(RECEIVED.into()), target_lufs: Some(-18.0), ..Default::default() };
+        let p = decide(keep, 120.0, &ov).unwrap();
+        assert_eq!((p.profile.key, p.target_lufs, p.lowpass_hz), (RECEIVED, -18.0, 12000));
+        assert_eq!(p.to_json()["profile"], RECEIVED);
     }
 
     #[test]
     fn overrides_are_checked() {
-        let nature = genres::get("nature").unwrap().preset;
-        let bad = |ov: Overrides| decide(&nature, 60.0, &ov).is_err();
+        let keep = profiles::get(KEEP).unwrap();
+        let bad = |ov: Overrides| decide(keep, 60.0, &ov).is_err();
+        assert!(bad(Overrides { profile: Some("nature".into()), ..Default::default() }));
         assert!(bad(Overrides { trim_start: Some(-1.0), ..Default::default() }));
         assert!(bad(Overrides { trim_end: Some(f64::NAN), ..Default::default() }));
         assert!(bad(Overrides { target_lufs: Some(-5.0), ..Default::default() }));
@@ -238,15 +264,15 @@ mod tests {
         assert!(bad(Overrides { trim_start: Some(30.0), trim_end: Some(29.5), ..Default::default() }));
         assert!(!bad(Overrides { trim_start: Some(30.0), trim_end: Some(29.0), ..Default::default() }));
         // 1 秒より短い録音も、切らなければ作れる（既定に戻す・自分のマスターに切り替えるも断らない）
-        assert!(decide(&nature, 0.5, &Overrides::default()).is_ok());
-        assert!(decide(&nature, 0.5, &Overrides { use_master: true, ..Default::default() }).is_ok());
-        assert!(decide(&nature, 0.5, &Overrides { trim_start: Some(0.1), ..Default::default() }).is_err());
+        assert!(decide(keep, 0.5, &Overrides::default()).is_ok());
+        assert!(decide(keep, 0.5, &Overrides { use_master: true, ..Default::default() }).is_ok());
+        assert!(decide(keep, 0.5, &Overrides { trim_start: Some(0.1), ..Default::default() }).is_err());
         // 保存した形から読める（無い項目は既定）
         let ov: Overrides = serde_json::from_str(r#"{"trim_start": 0.5}"#).unwrap();
         assert_eq!(ov, Overrides { trim_start: Some(0.5), ..Default::default() });
         assert_eq!(serde_json::to_string(&Overrides::default()).unwrap(), "{}");
-        let ov: Overrides = serde_json::from_str(r#"{"use_master": true}"#).unwrap();
-        assert!(ov.use_master);
+        let ov: Overrides = serde_json::from_str(r#"{"use_master": true, "profile": "even"}"#).unwrap();
+        assert!(ov.use_master && ov.profile.as_deref() == Some(EVEN));
     }
 
     #[test]

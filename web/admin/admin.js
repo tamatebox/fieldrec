@@ -1,7 +1,8 @@
 'use strict';
-// fieldrec の管理画面。録音と写真を分割してアップロードし、ジャンル・タグ・場所を付ける。
+// fieldrec の管理画面。録音と写真を分割してアップロードし、音の分類・タグ・場所を付ける。
+// 音声と写真はどちらが先でもよい（片方だけで登録し、もう片方は「編集」で足す）。
 // 写真はここ（ブラウザ）で縮小して JPEG にする。サーバーは画像を処理しない。
-// 写真の位置（EXIF の GPS）もここで読み、録音の位置に使う。
+// 写真の位置（EXIF の GPS）と撮った日もここで読み、録音の位置と録音日に使う。
 
 const CHUNK = 32 * 1024 * 1024; // Cloudflare の上限（100MB）より小さく
 const LARGE = 1600;
@@ -9,6 +10,12 @@ const SMALL = 480;
 const PHOTOS_MAX = 10;
 const STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const STATUS = { processing: '処理中', ready: '公開中', failed: '失敗' };
+
+// 待ちの録音に足りないもの（「音声待ち」「位置待ち」「音声と位置待ち」）
+function waitingFor(r) {
+  const need = [!r.original && '音声', r.lat == null && '位置'].filter(Boolean);
+  return need.length ? `${need.join('と')}待ち` : '待ち';
+}
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -28,17 +35,19 @@ function el(tag, attrs = {}, ...children) {
 
 const form = $('#form');
 const inputs = form.elements; // inputs.title はフォーム自身の title 属性になるので、入力欄はここから取る
-let defs = null; // ジャンルの定義
-let genre = null;
+let defs = null; // 分類・項目・マスタリングの型の定義（サーバーの sources.rs から）
+let sources = []; // 音の分類のキー。先頭が主な音
 let details = {};
 let point = null; // { lat, lon }
-let photos = []; // { file, large: { blob, w, h }, small: { blob }, url }
+let photos = []; // まだ送っていない写真 { file, large: { blob, w, h }, small: { blob }, url, gps }
 let editing = null; // 直している録音の ID
 let editingRec = null; // 直している録音（サーバーが返した形。マスタリングの欄が読む）
 let map = null;
 let marker = null;
 let busy = false;
 let refreshTimer = null;
+let preparing = 0; // 縮小している写真の数（終わるまで送らない）
+let dateFrom = null; // 録音日を入れた元（'audio'・'photo'・'hand'）。新しく足すときだけ、ファイルから入れる
 
 function message(text, isError = false) {
   const m = $('#message');
@@ -70,31 +79,77 @@ function today() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-// ---- ジャンルと選択肢 ----
+// ---- 録音日（ファイル名と写真から） ----
 
-function renderGenres() {
-  $('#genres').replaceChildren(
-    el('legend', {}, 'ジャンル'),
+// YYYY-MM-DD で、実在する日付か（2026-02-30 や 2026-13-01 は違う）
+function validDate(d) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+  const t = new Date(`${d}T00:00:00Z`);
+  return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
+}
+
+// ファイル名の頭の日付。X6 の既定は「YYMMDD_連番.WAV」、ほかに「YYYYMMDD_」。
+// 「00」で始まるのはレコーダーの時計が合っていないので使わない
+function dateFromName(name) {
+  const m = name.match(/^(\d{8}|\d{6})(?=[_\-\s.])/);
+  if (!m) return null;
+  const s = m[1].length === 6 ? `20${m[1]}` : m[1];
+  if (s.startsWith('2000')) return null;
+  const d = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+  return validDate(d) ? d : null;
+}
+
+// 新しく足すときだけ入れる。手で直した日は変えない。写真の日は、まだ何も入れていないときだけ（音声を先に使う）
+function prefillDate(date, from) {
+  if (editing || !date || dateFrom === 'hand' || (from === 'photo' && dateFrom)) return;
+  inputs.recorded_on.value = date;
+  dateFrom = from;
+}
+
+inputs.recorded_on.addEventListener('input', () => { dateFrom = 'hand'; });
+inputs.audio.addEventListener('change', () => {
+  const f = inputs.audio.files[0];
+  if (f) prefillDate(dateFromName(f.name), 'audio');
+});
+
+// ---- 音の分類と選択肢 ----
+
+// 主な音を 1 つと、ほかに聞こえる音をいくつでも。主な音を替えると、前の主な音は外れる
+function renderSources() {
+  const main = sources[0];
+  const pick = (next) => { sources = next; renderSources(); renderFields(); };
+  $('#main-source').replaceChildren(
+    el('legend', {}, '主な音'),
     ...defs.order.map((key) => {
-      const g = defs.genres[key];
+      const s = defs.sources[key];
       return el('button', {
-        type: 'button',
-        class: `genre${genre === key ? ' on' : ''}`,
-        style: `--c:${g.color}`,
-        onclick: () => {
-          if (genre !== key) { genre = key; details = {}; }
-          renderGenres();
-          renderFields();
-        },
-      }, g.label);
+        type: 'button', class: `source${main === key ? ' on' : ''}`, style: `--c:${s.color}`,
+        'aria-pressed': String(main === key),
+        onclick: () => pick([key, ...sources.slice(1).filter((k) => k !== key)]),
+      }, s.label);
+    }),
+  );
+  $('#other-sources').hidden = !main;
+  $('#other-sources').replaceChildren(
+    el('legend', {}, 'ほかに聞こえる音'),
+    ...defs.order.filter((key) => key !== main).map((key) => {
+      const s = defs.sources[key];
+      const on = sources.includes(key);
+      return el('button', {
+        type: 'button', class: `chip${on ? ' on' : ''}`, 'aria-pressed': String(on),
+        onclick: () => pick(on ? sources.filter((k) => k !== key) : [...sources, key]),
+      }, el('span', { class: 'dot', style: `--c:${s.color}` }), s.label);
     }),
   );
 }
 
+// 出す項目：共通の項目と、選んだ分類の項目（分類の並びの順）
+const fieldsFor = (list) => [...defs.shared, ...list.flatMap((k) => defs.sources[k]?.fields || [])];
+
 function renderFields() {
   const box = $('#fields');
-  if (!genre) { box.replaceChildren(); return; }
-  box.replaceChildren(...defs.genres[genre].fields.map((f) => {
+  if (!sources.length) { box.replaceChildren(); return; }
+  box.replaceChildren(...fieldsFor(sources).map((f) => {
     if (f.type === 'text') {
       return el('label', {}, f.label, el('input', {
         value: details[f.key] || '', maxlength: 200, autocomplete: 'off', placeholder: f.hint || null,
@@ -282,10 +337,11 @@ async function heifExif(file, v) {
   return null;
 }
 
-// TIFF の IFD0 → GPS の IFD から緯度・経度（度・分・秒の分数）を読む
-function gpsFromTiff(v, t) {
+// TIFF の IFD0 から、GPS の IFD の緯度・経度（度・分・秒の分数）と、Exif の IFD の撮った日（DateTimeOriginal）を読む。
+// 片方が読めなくても、もう片方は返す
+function exifFromTiff(v, t) {
   const order = v.getUint16(t);
-  if (order !== 0x4949 && order !== 0x4d4d) return null;
+  if (order !== 0x4949 && order !== 0x4d4d) return { gps: null, date: null };
   const le = order === 0x4949;
   const u16 = (o) => v.getUint16(t + o, le);
   const u32 = (o) => v.getUint32(t + o, le);
@@ -294,31 +350,47 @@ function gpsFromTiff(v, t) {
     for (let i = 0; i < n; i++) if (u16(ifd + 2 + i * 12) === tag) return ifd + 2 + i * 12;
     return null;
   };
-  const gpsEntry = entry(u32(4), 0x8825);
-  if (gpsEntry == null) return null;
-  const gps = u32(gpsEntry + 8);
-  const ref = (tag) => { const e = entry(gps, tag); return e == null ? '' : String.fromCharCode(v.getUint8(t + e + 8)); };
-  const degrees = (tag) => {
-    const e = entry(gps, tag);
-    if (e == null) return NaN;
+  const attempt = (f) => { try { return f(); } catch { return null; } };
+  const ifd0 = u32(4);
+  const gps = attempt(() => {
+    const gpsEntry = entry(ifd0, 0x8825);
+    if (gpsEntry == null) return null;
+    const ifd = u32(gpsEntry + 8);
+    const ref = (tag) => { const e = entry(ifd, tag); return e == null ? '' : String.fromCharCode(v.getUint8(t + e + 8)); };
+    const degrees = (tag) => {
+      const e = entry(ifd, tag);
+      if (e == null) return NaN;
+      const at = u32(e + 8);
+      const part = (k) => u32(at + k * 8) / u32(at + k * 8 + 4);
+      return part(0) + part(1) / 60 + part(2) / 3600;
+    };
+    const lat = degrees(2) * (ref(1) === 'S' ? -1 : 1);
+    const lon = degrees(4) * (ref(3) === 'W' ? -1 : 1);
+    return validPoint(lat, lon) && !(lat === 0 && lon === 0) ? { lat, lon } : null;
+  });
+  const date = attempt(() => {
+    const exifEntry = entry(ifd0, 0x8769);
+    if (exifEntry == null) return null;
+    const e = entry(u32(exifEntry + 8), 0x9003); // 「YYYY:MM:DD HH:MM:SS」（20 バイトなので、値は別の場所にある）
+    if (e == null || u32(e + 4) < 11) return null;
     const at = u32(e + 8);
-    const part = (k) => u32(at + k * 8) / u32(at + k * 8 + 4);
-    return part(0) + part(1) / 60 + part(2) / 3600;
-  };
-  const lat = degrees(2) * (ref(1) === 'S' ? -1 : 1);
-  const lon = degrees(4) * (ref(3) === 'W' ? -1 : 1);
-  return validPoint(lat, lon) && !(lat === 0 && lon === 0) ? { lat, lon } : null;
+    const text = Array.from({ length: 10 }, (_, k) => String.fromCharCode(v.getUint8(t + at + k))).join('');
+    const d = text.replace(/^(\d{4}):(\d{2}):(\d{2})$/, '$1-$2-$3');
+    return validDate(d) ? d : null;
+  });
+  return { gps, date };
 }
 
-async function readGps(file) {
+// 写真の位置と撮った日。読めないものは無いとして扱う
+async function readExif(file) {
   try {
     const head = new DataView(await file.slice(0, 256 * 1024).arrayBuffer());
     let tiff = null;
     if (head.byteLength > 4 && head.getUint16(0) === 0xffd8) tiff = jpegExif(head);
     else if (head.byteLength > 12 && fourcc(head, 4) === 'ftyp') tiff = await heifExif(file, head);
-    return tiff ? gpsFromTiff(tiff.view, tiff.start) : null;
+    return tiff ? exifFromTiff(tiff.view, tiff.start) : { gps: null, date: null };
   } catch {
-    return null; // 読めないものは位置なしとして扱う
+    return { gps: null, date: null };
   }
 }
 
@@ -372,11 +444,16 @@ async function preparePhoto(file) {
   }
 }
 
+// 「編集」のときに、もう登録してある写真（外せない）
+const savedPhotos = () => (editing && editingRec?.photos) || [];
+
 function renderPreviews() {
-  $('#previews').replaceChildren(...photos.map((p, i) => el('figure', {},
+  const saved = savedPhotos().map((p) => el('figure', { class: 'saved', title: '登録済み' },
+    el('img', { src: p.thumb, alt: '' })));
+  $('#previews').replaceChildren(...saved, ...photos.map((p, i) => el('figure', {},
     el('img', { src: p.url, alt: '' }),
     el('button', {
-      type: 'button', title: '外す',
+      type: 'button', title: '外す', disabled: busy, // 送っている間は外せない（送る写真と ID の並びがずれる）
       onclick: () => {
         URL.revokeObjectURL(p.url);
         photos.splice(i, 1);
@@ -390,17 +467,27 @@ function renderPreviews() {
 inputs.photos.addEventListener('change', async () => {
   const files = [...inputs.photos.files];
   inputs.photos.value = '';
-  if (photos.length + files.length > PHOTOS_MAX) message(`写真は ${PHOTOS_MAX} 枚までです`, true);
   let added = false;
-  for (const f of files.slice(0, PHOTOS_MAX - photos.length)) {
-    try {
-      const gps = await readGps(f);
-      photos.push({ ...(await preparePhoto(f)), gps });
-      added = true;
-      renderPreviews();
-    } catch (e) {
-      message(e.message, true);
+  preparing += 1;
+  try {
+    for (const f of files) {
+      // 1 枚ごとに数える（続けて選んだ分の縮小が、並んで進んでいることがある）
+      if (savedPhotos().length + photos.length >= PHOTOS_MAX) {
+        message(`写真は合わせて ${PHOTOS_MAX} 枚までです`, true);
+        break;
+      }
+      try {
+        const { gps, date } = await readExif(f);
+        photos.push({ ...(await preparePhoto(f)), gps });
+        prefillDate(date, 'photo');
+        added = true;
+        renderPreviews();
+      } catch (e) {
+        message(e.message, true);
+      }
     }
+  } finally {
+    preparing -= 1;
   }
   if (added) usePhotoGps({ added });
 });
@@ -449,48 +536,95 @@ function showProgress(ratio) {
   message(`アップロード中… ${Math.floor(ratio * 100)}%`);
 }
 
+// 順に送り、アップロード ID の並びを返す
+async function uploadAll(blobs) {
+  const total = blobs.reduce((s, b) => s + b.size, 0);
+  let done = 0;
+  const ids = [];
+  for (const b of blobs) {
+    ids.push(await uploadBlob(b, (n) => showProgress((done + n) / total)));
+    done += b.size;
+  }
+  return ids;
+}
+
+// 送る写真 1 枚につき 3 つ（原本・大・小）。ids は uploadAll の先頭から同じ並び。
+// 送り始めたときの写真の並び（list）で作る。送っている間に欄が変わっても、ずれない
+const photoBlobs = (list) => list.flatMap((p) => [p.file, p.large.blob, p.small.blob]);
+const photoRefs = (list, ids) => list.map((p, i) => ({
+  original: { upload: ids[i * 3], name: p.file.name },
+  large: { upload: ids[i * 3 + 1] },
+  small: { upload: ids[i * 3 + 2] },
+  w: p.large.w,
+  h: p.large.h,
+}));
+
+function clearPhotos() {
+  for (const p of photos) URL.revokeObjectURL(p.url);
+  photos = [];
+}
+
+// 登録できた写真を欄から外す
+function forgetPhotos(sent) {
+  for (const p of sent) URL.revokeObjectURL(p.url);
+  photos = photos.filter((p) => !sent.includes(p));
+}
+
 // ---- フォーム ----
 
 function collectMeta() {
-  if (!genre) throw new Error('ジャンルを選んでください');
+  if (!sources.length) throw new Error('主な音を選んでください');
   const title = inputs.title.value.trim();
   if (!title) throw new Error('タイトルを入れてください');
   if (!inputs.recorded_on.value) throw new Error('録音日を入れてください');
-  if (!point) throw new Error('位置を地図で選んでください');
+  // 出している項目の、選択肢にある値だけを送る（外した分類の項目や、前の形の値は送らない）
   const d = {};
-  for (const [k, v] of Object.entries(details)) {
+  for (const f of fieldsFor(sources)) {
+    let v = details[f.key];
+    if (f.type === 'multi') v = (Array.isArray(v) ? v : []).filter((x) => f.options.includes(x));
+    else if (f.type === 'single') v = f.options.includes(v) ? v : null;
+    else v = typeof v === 'string' ? v.trim() : '';
     if (v == null || v === '' || (Array.isArray(v) && v.length === 0)) continue;
-    d[k] = typeof v === 'string' ? v.trim() : v;
+    d[f.key] = v;
   }
-  return {
-    title, genre, details: d,
+  const meta = {
+    title, sources, details: d,
     tags: inputs.tags.value, note: inputs.note.value, place: inputs.place.value.trim(),
-    recorded_on: inputs.recorded_on.value, lat: point.lat, lon: point.lon,
+    recorded_on: inputs.recorded_on.value,
   };
+  // 位置は後からでもよい（音声と位置がそろうと公開する）
+  if (point) Object.assign(meta, { lat: point.lat, lon: point.lon });
+  return meta;
 }
 
 function setBusy(on) {
   busy = on;
   for (const id of ['#submit', '#cancel', '#plan-save', '#master-upload']) $(id).disabled = on;
+  // 送っている間は、送るファイルを変えさせない
+  inputs.audio.disabled = on;
+  inputs.photos.disabled = on;
+  for (const b of $('#previews').querySelectorAll('button')) b.disabled = on;
   if (!on) $('#progress').hidden = true;
 }
 
 function resetForm() {
   editing = null;
   form.reset();
-  genre = null;
+  sources = [];
   details = {};
-  for (const p of photos) URL.revokeObjectURL(p.url);
-  photos = [];
+  clearPhotos();
   clearPoint();
   $('#photo-pos').hidden = true;
   inputs.recorded_on.value = today();
-  $('#files').hidden = false;
+  dateFrom = null;
+  $('#audio-field').hidden = false;
+  $('#files-hint').hidden = false;
+  $('#waiting').hidden = true;
   $('#cancel').hidden = true;
   $('#form-title').textContent = '録音を足す';
   $('#submit').textContent = 'アップロード';
   renderMastering(null);
-  renderGenres();
+  renderSources();
   renderFields();
   renderPreviews();
 }
@@ -498,7 +632,7 @@ function resetForm() {
 function startEdit(r) {
   resetForm();
   editing = r.id;
-  genre = r.genre;
+  sources = [...(r.sources || [])];
   details = structuredClone(r.details || {});
   inputs.title.value = r.title;
   inputs.recorded_on.value = r.recorded_on;
@@ -506,14 +640,27 @@ function startEdit(r) {
   inputs.tags.value = r.tags.join(' ');
   inputs.note.value = r.note;
   setPoint(r.lat, r.lon, { fly: true });
-  $('#files').hidden = true; // 音声と写真の差し替えは、消して足し直す
   $('#cancel').hidden = false;
-  $('#form-title').textContent = `直す：${r.title}`;
+  $('#form-title').textContent = `編集：${r.title}`;
   $('#submit').textContent = '情報を保存';
   renderMastering(r);
-  renderGenres();
+  showEditState(r);
+  renderSources();
   renderFields();
   form.scrollIntoView({ behavior: 'smooth' });
+}
+
+// 編集している録音の状態（待ちの表示、音声の欄、登録した写真、マスタリングの記録）を描き直す。
+// 入れかけの値には触らない。保存の途中で、登録できた分を映すのにも使う
+function showEditState(r) {
+  renderRecord(r);
+  $('#mastering').hidden = r.status === 'waiting';
+  // 音声は無ければ足せる（差し替えは、消して足し直す）。写真は足せる
+  $('#audio-field').hidden = Boolean(r.original);
+  $('#files-hint').hidden = true;
+  $('#waiting').hidden = r.status !== 'waiting';
+  $('#waiting').textContent = `${waitingFor(r)}：音声と位置がそろうと、マスタリングして公開します`;
+  renderPreviews();
 }
 
 $('#cancel').addEventListener('click', () => { resetForm(); message(''); });
@@ -522,40 +669,49 @@ form.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (busy) return;
   try {
+    if (preparing) throw new Error('写真を読み込んでいます。終わってから押してください');
     const meta = collectMeta();
+    const audio = inputs.audio.files[0];
+    const sending = photos.slice(); // 送る写真（送り始めたときの並び）
     if (editing) {
       // 情報の保存はマスタリングの欄を送らず、フォームを閉じる。直しかけの値があれば確かめる
       if (planEdited() && !confirm('マスタリングの欄の変更は、まだ保存していません（「マスタリングを保存してやり直す」で保存します）。\n情報だけ保存しますか？')) return;
+      const was = editingRec;
       setBusy(true);
-      await sendJson('PATCH', `recordings/${editing}`, meta);
-      resetForm();
-      message('直しました');
-    } else {
-      const audio = inputs.audio.files[0];
-      if (!audio) throw new Error('音声ファイルを選んでください');
-      setBusy(true);
-      const blobs = [audio, ...photos.flatMap((p) => [p.file, p.large.blob, p.small.blob])];
-      const total = blobs.reduce((s, b) => s + b.size, 0);
-      let done = 0;
-      const ids = [];
-      for (const b of blobs) {
-        ids.push(await uploadBlob(b, (n) => showProgress((done + n) / total)));
-        done += b.size;
-      }
+      // 先にファイルを送り切ってから、情報 → 写真 → 音声の順に登録する。途中で失敗しても、
+      // 登録できた写真と音声は欄から外し、登録済みとして出すので、もう一度押したときに同じものを足さない
+      const ids = await uploadAll([...photoBlobs(sending), ...(audio ? [audio] : [])]);
       message('登録しています…');
-      await sendJson('POST', 'recordings', {
+      let view = await sendJson('PATCH', `recordings/${editing}`, meta);
+      showEditState(view);
+      if (sending.length) {
+        view = await sendJson('POST', `recordings/${editing}/photos`, { photos: photoRefs(sending, ids) });
+        forgetPhotos(sending);
+        showEditState(view);
+      }
+      if (audio) {
+        view = await sendJson('POST', `recordings/${editing}/audio`, { upload: ids[ids.length - 1], name: audio.name });
+        inputs.audio.value = '';
+        showEditState(view);
+      }
+      resetForm();
+      if (view.status === 'waiting') message(`保存しました（${waitingFor(view)}）`);
+      else if (was?.status === 'waiting') message('保存しました。音声と位置がそろったので、マスタリングして公開します');
+      else message('保存しました');
+    } else {
+      if (!audio && !sending.length) throw new Error('音声ファイルか写真を選んでください');
+      setBusy(true);
+      const ids = await uploadAll([...photoBlobs(sending), ...(audio ? [audio] : [])]);
+      message('登録しています…');
+      const view = await sendJson('POST', 'recordings', {
         ...meta,
-        audio: { upload: ids[0], name: audio.name },
-        photos: photos.map((p, i) => ({
-          original: { upload: ids[1 + i * 3], name: p.file.name },
-          large: { upload: ids[2 + i * 3] },
-          small: { upload: ids[3 + i * 3] },
-          w: p.large.w,
-          h: p.large.h,
-        })),
+        audio: audio ? { upload: ids[ids.length - 1], name: audio.name } : null,
+        photos: photoRefs(sending, ids),
       });
       resetForm();
-      message('アップロードしました。マスタリングが終わると公開されます');
+      message(view.status === 'waiting'
+        ? `登録しました（${waitingFor(view)}）。音声と位置がそろうと、マスタリングして公開します`
+        : 'アップロードしました。マスタリングが終わると公開されます');
     }
     await refresh();
   } catch (err) {
@@ -572,6 +728,7 @@ window.addEventListener('beforeunload', (e) => {
 // ---- マスタリングの記録（サーバーが残した受領書を読むだけ） ----
 
 const num = (x, unit, digits = 1) => (x == null ? '—' : `${Number(x).toFixed(digits)} ${unit}`);
+const profileLabel = (key) => defs.profiles.find((p) => p.key === key)?.label || key;
 const signed = (x) => (x == null ? '—' : `${x > 0 ? '+' : ''}${Number(x).toFixed(1)} dB`);
 const secs = (x) => `${Number(x || 0).toFixed(2)} 秒`;
 
@@ -594,7 +751,7 @@ function masteringInfo(m, open = false) {
       m.limit_db > 0 ? `（リミッターで約 ${num(m.limit_db, 'dB')} 削る）` : '（リミッターはほぼ効かない）',
       ` → 出力 ${num(m.output.i, 'LUFS')}・ピーク ${num(m.output.tp, 'dBTP', 2)}`,
       m.correction_db ? `（MP3 のはみ出しを ${signed(m.correction_db)} で直した）` : ''),
-    el('p', {}, `目標 ${num(p.target_lufs, 'LUFS')}・リミッターの上限 ${p.max_limit_db == null ? 'なし' : num(p.max_limit_db, 'dB')}・切った長さ：頭 ${secs(p.trim_start)}・終わり ${secs(p.trim_end)}`),
+    el('p', {}, p.profile ? `型：${profileLabel(p.profile)}・` : '', `目標 ${num(p.target_lufs, 'LUFS')}・リミッターの上限 ${p.max_limit_db == null ? 'なし' : num(p.max_limit_db, 'dB')}・切った長さ：頭 ${secs(p.trim_start)}・終わり ${secs(p.trim_end)}`),
   ];
   if (s) {
     lines.push(el('p', { class: 'suggestion' },
@@ -606,13 +763,41 @@ function masteringInfo(m, open = false) {
     lines);
 }
 
-// ---- マスタリングの上書き（「直す」のときだけ出す） ----
+// ---- マスタリングの上書き（「編集」のときだけ出す） ----
 
 const OVERRIDES = ['trim_start', 'trim_end', 'target_lufs', 'max_limit_db'];
+
+// 型の選択肢は定義から一度だけ作る。値 '' は「おすすめに従う」（型を選ばない）。
+// おすすめの印は記録ごとに付け替える（renderRecord）
+function buildProfiles() {
+  $('#profiles').append(
+    el('label', { class: 'radio' }, el('input', { type: 'radio', name: 'profile', value: '' }), ' おすすめに従う'),
+    ...defs.profiles.map((p) => el('label', { class: 'radio' },
+      el('input', { type: 'radio', name: 'profile', value: p.key }), ` ${p.label}`,
+      el('span', { class: 'recommended', 'data-key': p.key, hidden: true }, 'おすすめ'))),
+  );
+  for (const radio of form.querySelectorAll('input[name=profile]')) radio.addEventListener('change', syncDefaults);
+}
+
+// 選んでいる型（'' は「おすすめに従う」）。RadioNodeList の value に '' を入れても Chromium は
+// 選び直さない（前の選択が残る）ので、checked で読み書きする
+const chosenProfile = () => form.querySelector('input[name=profile]:checked')?.value ?? '';
+function chooseProfile(key) {
+  for (const radio of form.querySelectorAll('input[name=profile]')) radio.checked = radio.value === key;
+}
+
+// 空欄のときに使う値（使う型の既定）を、欄の薄い字で出す
+function syncDefaults() {
+  const key = chosenProfile() || editingRec?.recommended;
+  const d = defs.profiles.find((p) => p.key === key) || {};
+  inputs.target_lufs.placeholder = d.target_lufs == null ? '' : `既定 ${d.target_lufs}`;
+  inputs.max_limit_db.placeholder = d.max_limit_db == null ? '既定：上限なし' : `既定 ${d.max_limit_db}`;
+}
 
 function syncSource() {
   const master = inputs.source.value === 'master';
   for (const k of OVERRIDES) inputs[k].disabled = master;
+  for (const radio of form.querySelectorAll('input[name=profile]')) radio.disabled = master;
   $('#use-suggestion').disabled = master;
 }
 
@@ -623,13 +808,16 @@ function renderRecord(r) {
   $('#mastering-record').replaceChildren(
     masteringInfo(r.mastering, true) || el('p', { class: 'hint' }, 'まだマスタリングの記録がありません'));
   form.querySelector('input[name=source][value=master]').disabled = !r.masters.length;
+  for (const mark of form.querySelectorAll('#profiles .recommended')) mark.hidden = mark.dataset.key !== r.recommended;
+  syncDefaults(); // 「おすすめに従う」のときは、おすすめが変わると既定の値も変わる
   const s = r.mastering?.suggestion;
   // 短い録音では、山があっても切る長さが出ない
   $('#use-suggestion').hidden = !(s && (s.trim_start != null || s.trim_end != null));
 }
 
 function renderMastering(r) {
-  $('#mastering').hidden = !r;
+  // 音声と位置がそろうまでは、マスタリングの欄を出さない（サーバーも受けない）
+  $('#mastering').hidden = !r || r.status === 'waiting';
   renderRecord(r);
   if (!r) return;
   const p = r.plan || {};
@@ -637,11 +825,11 @@ function renderMastering(r) {
     radio.checked = radio.value === (p.use_master ? 'master' : 'auto');
   }
   for (const k of OVERRIDES) inputs[k].value = p[k] ?? '';
-  const d = r.defaults || {};
+  // 型を選んでいなければ「おすすめに従う」（おすすめの型で作る）
+  chooseProfile(p.profile ?? '');
   inputs.trim_start.placeholder = '既定 0';
   inputs.trim_end.placeholder = '既定 0';
-  inputs.target_lufs.placeholder = d.target_lufs == null ? '' : `既定 ${d.target_lufs}`;
-  inputs.max_limit_db.placeholder = d.max_limit_db == null ? '既定：上限なし' : `既定 ${d.max_limit_db}`;
+  syncDefaults();
   syncSource();
 }
 
@@ -655,12 +843,14 @@ function planEdited() {
   } catch {
     return true;
   }
-  return ['use_master', ...OVERRIDES].some((k) => (now[k] ?? null) !== (saved[k] ?? null));
+  return ['use_master', 'profile', ...OVERRIDES].some((k) => (now[k] ?? null) !== (saved[k] ?? null));
 }
 
 function readOverrides() {
   const plan = {};
   if (inputs.source.value === 'master') plan.use_master = true;
+  // 選んだ型をそのまま送る。「おすすめに従う」なら送らない（分類を直すと、おすすめに合わせて変わる）
+  if (chosenProfile()) plan.profile = chosenProfile();
   for (const k of OVERRIDES) {
     const t = inputs[k].value.trim();
     if (t === '') continue;
@@ -687,6 +877,8 @@ $('#use-suggestion').addEventListener('click', () => {
 
 $('#plan-reset').addEventListener('click', () => {
   for (const k of OVERRIDES) inputs[k].value = '';
+  chooseProfile('');
+  syncDefaults();
 });
 
 $('#plan-save').addEventListener('click', async () => {
@@ -731,33 +923,35 @@ const fileName = (s) => s.replace(/[/\\:*?"<>|\u0000-\u001f]/g, '_');
 
 function downloads(r) {
   const links = [
-    el('a', { href: r.original, download: fileName(`${r.id}_${r.audio_name || r.original.split('/').pop()}`) }, '原本'),
+    r.original ? el('a', { href: r.original, download: fileName(`${r.id}_${r.audio_name || r.original.split('/').pop()}`) }, '原本') : null,
     r.published ? el('a', { href: r.preview_audio, download: fileName(`${r.id}_${r.title}.mp3`) }, '公開中の MP3') : null,
     ...r.masters.map((m, i) => el('a', { href: m.url, download: fileName(`${r.id}_${m.name || m.file}`) },
       r.masters.length > 1 ? `自分のマスター ${i + 1}` : '自分のマスター')),
-  ];
-  return el('div', { class: 'downloads' }, 'ダウンロード：', links);
+  ].filter(Boolean);
+  return links.length ? el('div', { class: 'downloads' }, 'ダウンロード：', links) : null;
 }
 
 function item(r) {
-  const g = defs.genres[r.genre] || { label: r.genre, color: '#888' };
+  const main = defs.sources[r.sources[0]] || { color: '#888' };
+  const labels = r.sources.map((k) => defs.sources[k]?.label || k).join('・');
   const thumb = r.photos[0]?.thumb;
   const own = r.mastering?.source === 'master' ? '（自分のマスター）' : '';
   const gain = r.published && r.gain_db != null ? `（${signed(r.gain_db)}）` : own;
   // 一度公開したものは、やり直し中も、やり直しに失敗した後も、前の MP3 で公開を続ける
   const still = r.published && r.status !== 'ready' ? '・前の MP3 で公開中' : '';
   return el('li', { class: 'item' },
-    thumb ? el('img', { src: thumb, alt: '', loading: 'lazy' }) : el('div', { class: 'noimg', style: `--c:${g.color}` }),
+    thumb ? el('img', { src: thumb, alt: '', loading: 'lazy' }) : el('div', { class: 'noimg', style: `--c:${main.color}` }),
     el('div', { class: 'body' },
       el('div', { class: 'title' }, r.title),
-      el('div', { class: 'meta' }, [g.label, r.recorded_on, r.place].filter(Boolean).join(' · ')),
-      el('div', { class: `status ${r.status}` }, STATUS[r.status] || r.status, still, gain, r.error ? `：${r.error}` : ''),
+      el('div', { class: 'meta' }, [labels, r.recorded_on, r.place, r.photos.length ? '' : '写真なし'].filter(Boolean).join(' · ')),
+      el('div', { class: `status ${r.status}` },
+        r.status === 'waiting' ? waitingFor(r) : STATUS[r.status] || r.status, still, gain, r.error ? `：${r.error}` : ''),
       r.preview_audio ? el('audio', { controls: true, preload: 'metadata', src: r.preview_audio }) : null,
       masteringInfo(r.mastering),
       downloads(r),
     ),
     el('div', { class: 'buttons' },
-      el('button', { type: 'button', onclick: () => startEdit(r) }, '直す'),
+      el('button', { type: 'button', onclick: () => startEdit(r) }, '編集'),
       r.status === 'failed' ? el('button', { type: 'button', onclick: () => retry(r.id) }, 'やり直す') : null,
       el('button', { type: 'button', class: 'danger', onclick: () => remove(r) }, '消す'),
     ),
@@ -801,11 +995,12 @@ async function remove(r) {
 
 (async () => {
   try {
-    defs = await api('genres');
+    defs = await api('definitions');
   } catch (e) {
     message(e.message, true);
     return;
   }
+  buildProfiles();
   try {
     initMap();
   } catch {

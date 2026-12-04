@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::db::{Photo, Recording};
-use crate::genres;
+use crate::plan;
+use crate::profiles;
+use crate::sources;
 
 pub const TITLE_MAX: usize = 120;
 pub const PLACE_MAX: usize = 120;
@@ -19,7 +21,8 @@ pub const PHOTOS_MAX: usize = 10;
 #[derive(Debug, Default, Deserialize)]
 pub struct MetaInput {
     pub title: Option<String>,
-    pub genre: Option<String>,
+    /// 音の分類のキーの並び（先頭が主な音）
+    pub sources: Option<Vec<String>>,
     pub details: Option<Value>,
     pub tags: Option<Value>,
     pub note: Option<String>,
@@ -33,14 +36,15 @@ pub struct MetaInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meta {
     pub title: String,
-    pub genre: String,
+    pub sources: Vec<String>,
     pub details: Map<String, Value>,
     pub tags: Vec<String>,
     pub note: String,
     pub place: String,
     pub recorded_on: String,
-    pub lat: f64,
-    pub lon: f64,
+    /// 位置（後から足してもよい）
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
 }
 
 fn text(value: Option<&str>, limit: usize, label: &str, required: bool) -> Result<String, String> {
@@ -122,42 +126,43 @@ fn coords(lat: Option<f64>, lon: Option<f64>) -> Result<Option<(f64, f64)>, Stri
     }
 }
 
-/// 作成のときの検査。場所と録音日は必須。
+/// 作成のときの検査。録音日は必須。位置は後から足してもよい（音声と位置がそろうまで処理しない）。
 pub fn validate_new(input: &MetaInput) -> Result<Meta, String> {
-    let genre = input.genre.as_deref().and_then(genres::get).ok_or("ジャンルを選んでください")?;
+    let sources = sources::validate_sources(input.sources.as_deref().unwrap_or_default())?;
     let recorded_on = input.recorded_on.clone().unwrap_or_default();
     if !valid_date(&recorded_on) {
         return Err("録音日は YYYY-MM-DD で渡してください".into());
     }
-    let (lat, lon) = coords(input.lat, input.lon)?.ok_or("場所を地図で選んでください")?;
+    let location = coords(input.lat, input.lon)?;
     Ok(Meta {
         title: text(input.title.as_deref(), TITLE_MAX, "タイトル", true)?,
-        genre: genre.key.into(),
-        details: genres::validate_details(genre, input.details.as_ref())?,
+        details: sources::validate_details(&sources, input.details.as_ref())?,
+        sources,
         tags: normalize_tags(input.tags.as_ref())?,
         note: text(input.note.as_deref(), NOTE_MAX, "メモ", false)?,
         place: text(input.place.as_deref(), PLACE_MAX, "場所の名前", false)?,
         recorded_on,
-        lat,
-        lon,
+        lat: location.map(|l| l.0),
+        lon: location.map(|l| l.1),
     })
 }
 
-/// 編集。渡された項目だけを rec に当てる。ジャンルが変わってマスタリングをやり直すなら true。
+/// 使う型（型を選んでいなければ、分類と種類から決めたおすすめの型）。
+fn profile_of(rec: &Recording) -> &'static str {
+    plan::choose(profiles::recommend(&rec.sources, &rec.details), &rec.plan).key
+}
+
+/// 編集。渡された項目だけを rec に当てる。分類や種類を直して使う型が変わり、マスタリングを
+/// やり直すなら true（型を自分で選んでいれば、分類を直しても変わらない）。
 pub fn apply_patch(rec: &mut Recording, input: &MetaInput) -> Result<bool, String> {
-    let mut remaster = false;
-    if let Some(g) = &input.genre {
-        let genre = genres::get(g).ok_or("ジャンルを選んでください")?;
-        if genre.key != rec.genre {
-            rec.genre = genre.key.into();
-            // 前のジャンルの選択肢は使えないので、渡されなければ空にする
-            rec.details = Map::new();
-            remaster = true;
-        }
+    let before = profile_of(rec);
+    if let Some(s) = &input.sources {
+        rec.sources = sources::validate_sources(s)?;
+        // もう出さない項目の値は外す（渡されれば、下で置き換わる）
+        rec.details = sources::prune_details(&rec.sources, &rec.details);
     }
-    let genre = genres::get(&rec.genre).ok_or("ジャンルが不明です")?;
     if input.details.is_some() {
-        rec.details = genres::validate_details(genre, input.details.as_ref())?;
+        rec.details = sources::validate_details(&rec.sources, input.details.as_ref())?;
     }
     if input.title.is_some() {
         rec.title = text(input.title.as_deref(), TITLE_MAX, "タイトル", true)?;
@@ -177,11 +182,12 @@ pub fn apply_patch(rec: &mut Recording, input: &MetaInput) -> Result<bool, Strin
         }
         rec.recorded_on = d.clone();
     }
+    // 位置は足すか直すだけ（消せない）
     if let Some((lat, lon)) = coords(input.lat, input.lon)? {
-        rec.lat = lat;
-        rec.lon = lon;
+        rec.lat = Some(lat);
+        rec.lon = Some(lon);
     }
-    Ok(remaster)
+    Ok(profile_of(rec) != before)
 }
 
 /// 読みやすい ID：録音日 + 乱数（例 20261215-3fa9c1）。
@@ -222,7 +228,7 @@ pub fn safe_ext(name: &str) -> String {
 /// 原本のフォルダに、メタデータの写しを置く（DB が無くても原本だけで中身がわかるように）。
 pub fn write_meta_json(folder: &Path, rec: &Recording, pics: &[Photo]) -> std::io::Result<()> {
     let data = json!({
-        "id": rec.id, "title": rec.title, "genre": rec.genre, "details": rec.details,
+        "id": rec.id, "title": rec.title, "sources": rec.sources, "details": rec.details,
         "tags": rec.tags, "note": rec.note, "lat": rec.lat, "lon": rec.lon, "place": rec.place,
         "recorded_on": rec.recorded_on, "audio_file": rec.audio_file, "audio_name": rec.audio_name,
         "created_at": rec.created_at,
@@ -242,8 +248,8 @@ mod tests {
     fn input() -> MetaInput {
         MetaInput {
             title: Some(" 夜明けの森 ".into()),
-            genre: Some("nature".into()),
-            details: Some(json!({"sounds": ["鳥"]})),
+            sources: Some(vec!["biophony".into(), "geophony".into()]),
+            details: Some(json!({"scene": ["森"], "species": "オオルリ"})),
             tags: Some(json!("#dawn, 鳥　朝")),
             recorded_on: Some("2026-12-15".into()),
             lat: Some(18.7883),
@@ -257,12 +263,59 @@ mod tests {
         let m = validate_new(&input()).unwrap();
         assert_eq!(m.title, "夜明けの森");
         assert_eq!(m.tags, vec!["dawn", "鳥", "朝"]);
-        assert_eq!(m.details.get("sounds").unwrap(), &json!(["鳥"]));
+        assert_eq!(m.sources, vec!["biophony", "geophony"]);
+        assert_eq!(Value::Object(m.details), json!({"scene": ["森"], "species": "オオルリ"}));
+        assert!(validate_new(&MetaInput { sources: None, ..input() }).is_err());
+        assert!(validate_new(&MetaInput { sources: Some(vec!["nature".into()]), ..input() }).is_err());
+    }
+
+    fn saved() -> Recording {
+        let m = validate_new(&input()).unwrap();
+        let (_dir, _conn, mut rec) = crate::db::tests::setup();
+        (rec.title, rec.sources, rec.details) = (m.title, m.sources, m.details);
+        rec
+    }
+
+    fn patch(v: Value) -> MetaInput {
+        serde_json::from_value(v).unwrap()
     }
 
     #[test]
-    fn location_and_date_are_required() {
-        assert!(validate_new(&MetaInput { lat: None, lon: None, ..input() }).is_err());
+    fn remastering_follows_the_profile_in_use() {
+        let mut rec = saved();
+        // 分類を変えても、おすすめの型が同じ（残す）ならやり直さない。もう出さない項目は外れる
+        assert!(!apply_patch(&mut rec, &patch(json!({"sources": ["geophony", "anthrophony"]}))).unwrap());
+        assert_eq!(Value::Object(rec.details.clone()), json!({"scene": ["森"]}));
+        // 主な音が人で、種類に祭りがあれば、そろえるになるのでやり直す
+        let p = patch(json!({"sources": ["anthrophony"], "details": {"scene": ["森"], "kind": ["祭り"]}}));
+        assert!(apply_patch(&mut rec, &p).unwrap());
+        // 種類だけ直しても、型が変われば同じ
+        assert!(apply_patch(&mut rec, &patch(json!({"details": {"kind": ["話し声"]}}))).unwrap());
+        assert!(!apply_patch(&mut rec, &patch(json!({"title": "x"}))).unwrap());
+        // 型を自分で選んでいれば、分類を直しても型は変わらず、やり直さない
+        rec.plan.profile = Some("even".into());
+        assert!(!apply_patch(&mut rec, &patch(json!({"sources": ["radio"]}))).unwrap());
+        assert!(apply_patch(&mut rec, &patch(json!({"sources": []}))).is_err());
+        assert!(apply_patch(&mut rec, &patch(json!({"details": {"band": "UHF"}}))).is_err());
+    }
+
+    #[test]
+    fn a_location_can_be_added_but_not_removed() {
+        let mut rec = saved();
+        (rec.lat, rec.lon) = (None, None);
+        apply_patch(&mut rec, &patch(json!({"title": "x"}))).unwrap();
+        assert_eq!((rec.lat, rec.lon), (None, None));
+        apply_patch(&mut rec, &patch(json!({"lat": 18.8, "lon": 98.9}))).unwrap();
+        assert_eq!((rec.lat, rec.lon), (Some(18.8), Some(98.9)));
+        apply_patch(&mut rec, &patch(json!({"lat": null, "lon": null}))).unwrap();
+        assert_eq!((rec.lat, rec.lon), (Some(18.8), Some(98.9)));
+    }
+
+    #[test]
+    fn the_date_is_required_and_the_location_can_come_later() {
+        let m = validate_new(&MetaInput { lat: None, lon: None, ..input() }).unwrap();
+        assert_eq!((m.lat, m.lon), (None, None));
+        assert_eq!(validate_new(&input()).unwrap().lat, Some(18.7883));
         assert!(validate_new(&MetaInput { lon: None, ..input() }).is_err());
         assert!(validate_new(&MetaInput { lat: Some(91.0), ..input() }).is_err());
         assert!(validate_new(&MetaInput { recorded_on: Some("2026-02-30".into()), ..input() }).is_err());

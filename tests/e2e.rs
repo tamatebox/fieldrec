@@ -156,7 +156,7 @@ fn upload_master_publish_edit_delete() {
     let addr = serve(s, None);
     let c = Client { base: format!("http://{addr}"), agent: agent() };
 
-    // 静かなピンクノイズ（自然の録音の代わり）と写真
+    // 静かなピンクノイズ（森の録音の代わり）と写真
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     let wav = src.join("ZOOM0001.WAV");
@@ -185,38 +185,45 @@ fn upload_master_publish_edit_delete() {
         c.upload(uid, &jpg);
     }
 
-    // 場所が無いと断る（アップロードは残る）
+    // 音声も写真も無いと断る
     let mut body = json!({
-        "title": "夜明けの森", "genre": "nature", "recorded_on": "2026-12-15",
-        "details": {"sounds": ["鳥", "虫"]}, "tags": "dawn, 鳥",
-        "place": "Doi Suthep", "note": "1 行目\n2 行目",
-        "audio": {"upload": ids[0], "name": "ZOOM0001.WAV"},
-        "photos": [{
-            "original": {"upload": ids[1], "name": "IMG_0001.HEIC"},
-            "large": {"upload": ids[2]}, "small": {"upload": ids[3]}, "w": 64, "h": 48
-        }],
+        "title": "夜明けの森", "sources": ["biophony", "geophony"], "recorded_on": "2026-12-15",
+        "details": {"scene": ["森"], "species": "オオルリ", "kind": ["祭り"]}, "tags": "dawn, 鳥",
+        "place": "Doi Suthep", "note": "1 行目\n2 行目", "lat": 18.8048, "lon": 98.9216,
     });
     let (status, err) = c.json("POST", "/admin/api/recordings", Some(body.clone()));
     assert_eq!(status, 400, "{err}");
-    body["lat"] = json!(18.8048);
-    body["lon"] = json!(98.9216);
+    // 音声と位置がそろっているので、すぐに処理する
+    body["audio"] = json!({"upload": ids[0], "name": "ZOOM0001.WAV"});
+    body["photos"] = json!([{
+        "original": {"upload": ids[1], "name": "IMG_0001.HEIC"},
+        "large": {"upload": ids[2]}, "small": {"upload": ids[3]}, "w": 64, "h": 48
+    }]);
     let (status, created) = c.json("POST", "/admin/api/recordings", Some(body));
-    assert_eq!(status, 201, "{created}");
+    assert_eq!((status, &created["status"]), (201, &json!("processing")), "{created}");
     let id = created["id"].as_str().unwrap().to_string();
     assert!(id.starts_with("20261215-"));
 
     let rec = c.wait_status(&id, "ready");
     assert!(rec["gain_db"].as_f64().unwrap() > 5.0, "{rec}");
-    // 受領書：測った値と、作った MP3 を測った値
+    // 選んでいない分類（人）の項目は捨てる。おすすめの型は「残す」で、それで作る
+    assert_eq!(rec["details"], json!({"scene": ["森"], "species": "オオルリ"}), "{rec}");
+    assert_eq!(rec["recommended"], "keep", "{rec}");
+    // 受領書：使った型と値、測った値と、作った MP3 を測った値
+    assert_eq!(rec["mastering"]["plan"]["profile"], "keep", "{rec}");
     assert_eq!(rec["mastering"]["plan"]["target_lufs"], -20.0, "{rec}");
     assert!(rec["mastering"]["output"]["tp"].as_f64().unwrap() <= mastering::PEAK_MAX_DBTP, "{rec}");
     assert!((rec["duration"].as_f64().unwrap() - 8.0).abs() < 0.1, "{rec}");
     assert_eq!(rec["preview_audio"], format!("preview/audio/{id}.mp3?v=0"));
 
-    // 公開の一覧と MP3。自然は -20 LUFS 前後、真のピークは -1.0 dBTP 以下
+    // 公開の一覧と MP3。「残す」は -20 LUFS 前後、真のピークは -1.0 dBTP 以下
     let index = read_index(&public);
     let f = &index["features"][0];
     assert_eq!(f["properties"]["id"], id.as_str());
+    assert_eq!(f["properties"]["sources"], json!(["biophony", "geophony"]));
+    let defs: Value =
+        serde_json::from_slice(&std::fs::read(public.join("data/definitions.json")).unwrap()).unwrap();
+    assert_eq!(defs["order"], json!(["biophony", "geophony", "anthrophony", "radio"]));
     assert_eq!(f["geometry"]["coordinates"], json!([98.9216, 18.8048]));
     assert_eq!(f["properties"]["tags"], json!(["dawn", "鳥"]));
     assert_eq!(f["properties"]["photos"][0]["thumb"], format!("photos/{id}-0-s.jpg"));
@@ -245,13 +252,21 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(status, 200);
     assert_eq!(read_index(&public)["features"][0]["properties"]["title"], "朝の森");
 
-    // ジャンルを変えるとマスタリングし直す（音楽・祭りは -16 LUFS 前後）。その間も前の MP3 で公開を続ける
-    let (status, _) = c.json(
+    // 分類を変えても、おすすめの型が同じならやり直さない（rev は 0 のまま）
+    let (status, view) = c.json(
         "PATCH",
         &format!("/admin/api/recordings/{id}"),
-        Some(json!({"genre": "music", "details": {"kind": ["祭り"]}})),
+        Some(json!({"sources": ["geophony", "biophony"]})),
     );
-    assert_eq!(status, 200);
+    assert_eq!((status, &view["rev"], &view["status"]), (200, &json!(0), &json!("ready")), "{view}");
+    // 主な音を人にして種類に祭りを入れると、おすすめが「そろえる」（-16 LUFS 前後）になり、やり直す。
+    // その間も前の MP3 で公開を続ける
+    let (status, view) = c.json(
+        "PATCH",
+        &format!("/admin/api/recordings/{id}"),
+        Some(json!({"sources": ["anthrophony", "biophony"], "details": {"kind": ["祭り"]}})),
+    );
+    assert_eq!((status, &view["recommended"]), (200, &json!("even")), "{view}");
     assert_eq!(read_index(&public)["features"].as_array().unwrap().len(), 1);
     let rec = c.wait_status(&id, "ready");
     assert_eq!(
@@ -259,9 +274,14 @@ fn upload_master_publish_edit_delete() {
         (&json!(1), &json!(format!("preview/audio/{id}.mp3?v=1")))
     );
     assert!(!public.join(format!("audio/{id}.mp3.tmp")).exists());
+    assert_eq!(rec["mastering"]["plan"]["profile"], "even", "{rec}");
     let loud = mastering::measure(&mp3, &[]).unwrap();
     assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
-    assert_eq!(read_index(&public)["features"][0]["properties"]["details"], json!({"kind": ["祭り"]}));
+    let props = &read_index(&public)["features"][0]["properties"];
+    assert_eq!(
+        (&props["sources"], &props["details"]),
+        (&json!(["anthrophony", "biophony"]), &json!({"kind": ["祭り"]}))
+    );
 
     // 消すと一覧と公開ファイルから外れ、原本は _deleted に移る
     let (status, _) = c.json("DELETE", &format!("/admin/api/recordings/{id}"), None);
@@ -270,6 +290,124 @@ fn upload_master_publish_edit_delete() {
     assert!(!mp3.exists());
     assert!(!originals.join(&id).exists());
     assert_eq!(std::fs::read_dir(originals.join("_deleted")).unwrap().count(), 1);
+}
+
+/// 写真だけ（スマホから）や音声だけ（PC から）で登録し、もう一方を後から足す。
+/// 音声と位置がそろうまで、処理も公開もしない。
+#[test]
+fn audio_and_photos_in_either_order() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]);
+    let public = s.public_dir.clone();
+    let originals = s.originals_dir.clone();
+    let addr = serve(s, None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    let wav = tmp.path().join("261203_0007.WAV");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=d=4:c=pink:a=0.08:r=48000",
+        "-c:a",
+        "pcm_s16le",
+        wav.to_str().unwrap(),
+    ]);
+    let jpg = tmp.path().join("p.jpg");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=green:s=64x48", "-frames:v", "1", jpg.to_str().unwrap()]);
+    let uid = |n: u32| format!("{n:08x}-d9cb-469f-a165-70867728950e");
+    // 写真 1 枚（原本・大・小）を上げて、登録に渡す形にする
+    let photo = |n: u32| {
+        for k in 0..3 {
+            c.upload(&uid(n + k), &jpg);
+        }
+        json!({"original": {"upload": uid(n), "name": format!("IMG_{n}.HEIC")},
+               "large": {"upload": uid(n + 1)}, "small": {"upload": uid(n + 2)}, "w": 64, "h": 48})
+    };
+    let base = json!({"title": "写真から", "sources": ["biophony"], "recorded_on": "2026-12-03"});
+
+    // 写真が先（位置はまだ無い）。音声も位置も無いので待つ
+    let mut body = base.clone();
+    body["photos"] = json!([photo(0x10)]);
+    let (status, view) = c.json("POST", "/admin/api/recordings", Some(body));
+    assert_eq!(
+        (status, &view["status"], &view["original"], &view["lat"]),
+        (201, &json!("waiting"), &Value::Null, &Value::Null),
+        "{view}"
+    );
+    let a = view["id"].as_str().unwrap().to_string();
+    let at = |rest: &str| format!("/admin/api/recordings/{a}{rest}");
+    // 待ちの間は、マスタリングの操作を断る
+    assert_eq!(c.json("POST", &at("/retry"), None).0, 400);
+    assert_eq!(c.json("PUT", &at("/plan"), Some(json!({"rev": 0, "plan": {}}))).0, 400);
+    c.upload(&uid(0x20), &wav);
+    assert_eq!(c.json("POST", &at("/masters"), Some(json!({"upload": uid(0x20), "name": "m.wav"}))).0, 400);
+    // 位置を足しても、音声がまだ無いので待つ。公開もしない
+    let (status, view) = c.json("PATCH", &at(""), Some(json!({"lat": 18.8, "lon": 98.9})));
+    assert_eq!((status, &view["status"]), (200, &json!("waiting")), "{view}");
+    assert_eq!(read_index(&public)["features"], json!([]));
+    // 音声を足すと、そろったので処理して公開する
+    let (status, view) =
+        c.json("POST", &at("/audio"), Some(json!({"upload": uid(0x20), "name": "261203_0007.WAV"})));
+    assert_eq!((status, &view["status"], &view["rev"]), (200, &json!("processing"), &json!(1)), "{view}");
+    let rec = c.wait_status(&a, "ready");
+    assert_eq!(rec["original"], format!("originals/{a}/audio.wav"));
+    assert_eq!(std::fs::read(originals.join(&a).join("audio.wav")).unwrap(), std::fs::read(&wav).unwrap());
+    let f = &read_index(&public)["features"][0];
+    assert_eq!((&f["properties"]["id"], &f["geometry"]["coordinates"]), (&json!(a), &json!([98.9, 18.8])));
+    assert_eq!(f["properties"]["photos"].as_array().unwrap().len(), 1);
+    // 音声は差し替えない
+    c.upload(&uid(0x21), &wav);
+    assert_eq!(c.json("POST", &at("/audio"), Some(json!({"upload": uid(0x21), "name": "x.wav"}))).0, 409);
+
+    // 音声が先（位置は写真から後で）
+    c.upload(&uid(0x30), &wav);
+    let mut body = base.clone();
+    body["title"] = json!("音声から");
+    body["audio"] = json!({"upload": uid(0x30), "name": "261203_0007.WAV"});
+    let (status, view) = c.json("POST", "/admin/api/recordings", Some(body));
+    assert_eq!((status, &view["status"], &view["lat"]), (201, &json!("waiting"), &Value::Null), "{view}");
+    let b = view["id"].as_str().unwrap().to_string();
+    let bt = |rest: &str| format!("/admin/api/recordings/{b}{rest}");
+    let (status, view) = c.json("POST", &bt("/photos"), Some(json!({"photos": [photo(0x40)]})));
+    assert_eq!(
+        (status, &view["status"], &view["photos"][0]["position"]),
+        (200, &json!("waiting"), &json!(0)),
+        "{view}"
+    );
+    // 合わせて 10 枚を超える分は断る（アップロードを確かめる前に）
+    let many: Vec<Value> = (0..10)
+        .map(|_| {
+            json!({"original": {"upload": uid(0x50)}, "large": {"upload": uid(0x50)},
+                                                  "small": {"upload": uid(0x50)}, "w": 1, "h": 1})
+        })
+        .collect();
+    let (status, err) = c.json("POST", &bt("/photos"), Some(json!({"photos": many})));
+    assert!(status == 400 && err["error"].as_str().unwrap().contains("10 枚"), "{status} {err}");
+    // 位置を足すと、そろったので処理して公開する
+    let (status, view) = c.json("PATCH", &bt(""), Some(json!({"lat": 35.0, "lon": 135.7})));
+    assert_eq!((status, &view["status"]), (200, &json!("processing")), "{view}");
+    c.wait_status(&b, "ready");
+    // 公開中の録音にも写真を足せ、公開の一覧に出る。並びは今ある写真の後ろ
+    let (status, view) = c.json("POST", &bt("/photos"), Some(json!({"photos": [photo(0x60)]})));
+    assert_eq!((status, &view["photos"][1]["position"]), (200, &json!(1)), "{view}");
+    let index = read_index(&public);
+    let f =
+        index["features"].as_array().unwrap().iter().find(|f| f["properties"]["id"] == b.as_str()).unwrap();
+    assert_eq!(f["properties"]["photos"][1]["thumb"], format!("photos/{b}-1-s.jpg"));
+    assert!(public.join(format!("photos/{b}-1.jpg")).exists());
+    assert!(
+        originals.join(&b).join("photo-0.heic").exists() && originals.join(&b).join("photo-1.heic").exists()
+    );
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(originals.join(&b).join("meta.json")).unwrap()).unwrap();
+    assert_eq!(
+        (meta["audio_file"].as_str(), meta["photos"].as_array().unwrap().len()),
+        (Some("audio.wav"), 2)
+    );
 }
 
 /// 4 チャンネルの録音（レコーダーの内蔵マイク＋外部入力など）は、ステレオにまとめて公開する。
@@ -302,7 +440,7 @@ fn mixes_more_than_two_channels_down_to_stereo() {
     let (status, created) = c.json(
         "POST",
         "/admin/api/recordings",
-        Some(json!({"title": "4ch", "genre": "music", "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
+        Some(json!({"title": "4ch", "sources": ["anthrophony"], "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
                     "audio": {"upload": uid, "name": "4ch.wav"}})),
     );
     assert_eq!(status, 201, "{created}");
@@ -311,13 +449,14 @@ fn mixes_more_than_two_channels_down_to_stereo() {
     assert_eq!(mastering::probe(&public.join(format!("audio/{id}.mp3"))).unwrap().channels, 2);
 }
 
-fn create(c: &Client, uid: &str, path: &Path, genre: &str) -> String {
+/// source を主な音にして登録する。
+fn create(c: &Client, uid: &str, path: &Path, source: &str) -> String {
     c.upload(uid, path);
     let name = path.file_name().unwrap().to_str().unwrap();
     let (status, created) = c.json(
         "POST",
         "/admin/api/recordings",
-        Some(json!({"title": name, "genre": genre, "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
+        Some(json!({"title": name, "sources": [source], "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
                     "audio": {"upload": uid, "name": name}})),
     );
     assert_eq!(status, 201, "{created}");
@@ -362,7 +501,8 @@ fn keeps_the_true_peak_of_a_low_rate_recording() {
     let loud = mastering::measure(&public.join(format!("audio/{id}.mp3")), &[]).unwrap();
     assert!(loud.tp.unwrap() <= mastering::PEAK_MAX_DBTP, "{loud:?} {rec}");
     assert_eq!(rec["mastering"]["sample_rate"], 48000);
-    // ラジオでは操作音を探さない
+    // 主な音がラジオなら受信音の型で作り、操作音を探さない
+    assert_eq!(rec["mastering"]["plan"]["profile"], "radio", "{rec}");
     assert_eq!(rec["mastering"]["suggestion"], Value::Null, "{rec}");
 }
 
@@ -396,7 +536,7 @@ fn edge_rumble_becomes_a_trim_candidate() {
         "pcm_s24le",
         wav.to_str().unwrap(),
     ]);
-    let id = create(&c, "7f8fad5b-d9cb-469f-a165-70867728950e", &wav, "nature");
+    let id = create(&c, "7f8fad5b-d9cb-469f-a165-70867728950e", &wav, "geophony");
     let rec = c.wait_status(&id, "ready");
     let sug = &rec["mastering"]["suggestion"];
     let start = sug["trim_start"].as_f64().unwrap();
@@ -433,23 +573,30 @@ fn plan_own_master_and_downloads() {
         "pcm_s24le",
         wav.to_str().unwrap(),
     ]);
-    let id = create(&c, "8f8fad5b-d9cb-469f-a165-70867728950e", &wav, "nature");
+    let id = create(&c, "8f8fad5b-d9cb-469f-a165-70867728950e", &wav, "biophony");
     c.wait_status(&id, "ready");
     let mp3 = public.join(format!("audio/{id}.mp3"));
     let folder = originals.join(&id);
     let plan_url = format!("/admin/api/recordings/{id}/plan");
 
-    // 頭と終わりを 1 秒ずつ切る。rev 0 の画面から保存して rev 1 になる
-    let (status, view) =
-        c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": {"trim_start": 1, "trim_end": 1}})));
+    // 型を「そろえる」にして、頭と終わりを 1 秒ずつ切る。rev 0 の画面から保存して rev 1 になる
+    let plan = json!({"profile": "even", "trim_start": 1, "trim_end": 1});
+    let (status, view) = c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": plan})));
     assert_eq!(status, 200, "{view}");
-    assert_eq!((&view["rev"], &view["plan"]), (&json!(1), &json!({"trim_start": 1.0, "trim_end": 1.0})));
+    assert_eq!(
+        (&view["rev"], &view["plan"]),
+        (&json!(1), &json!({"profile": "even", "trim_start": 1.0, "trim_end": 1.0}))
+    );
     let rec = c.wait_status(&id, "ready");
     assert!((rec["duration"].as_f64().unwrap() - 6.0).abs() < 0.1, "{rec}");
     assert_eq!(rec["mastering"]["plan"]["trim_start"], 1.0);
+    assert_eq!((&rec["mastering"]["plan"]["profile"], &rec["recommended"]), (&json!("even"), &json!("keep")));
+    let loud = mastering::measure(&mp3, &[]).unwrap();
+    assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
     // 古い rev の画面からは保存できない。範囲外や、長すぎる切り方、まだ無いマスターも断る
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": {}}))).0, 409);
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"target_lufs": -5}}))).0, 400);
+    assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"profile": "music"}}))).0, 400);
     assert_eq!(
         c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"trim_start": 4, "trim_end": 4}}))).0,
         400
@@ -532,11 +679,12 @@ fn plan_own_master_and_downloads() {
     // 原本のフォルダの外（DB）には出られない
     assert_eq!(c.json("GET", "/admin/originals/%2e%2e/fieldrec.sqlite3", None).0, 404);
 
-    // 自動に戻す
+    // 自動に戻す（型もおすすめの「残す」に戻る）
     let rev = rec["rev"].as_i64().unwrap();
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": rev, "plan": {}}))).0, 200);
     let rec = c.wait_status(&id, "ready");
     assert_eq!(rec["mastering"]["source"], "original", "{rec}");
+    assert_eq!(rec["mastering"]["plan"]["profile"], "keep", "{rec}");
 }
 
 #[test]
@@ -549,7 +697,7 @@ fn rejects_files_that_are_not_audio() {
     let (status, err) = c.json(
         "POST",
         "/admin/api/recordings",
-        Some(json!({"title": "x", "genre": "radio", "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
+        Some(json!({"title": "x", "sources": ["radio"], "recorded_on": "2026-12-01", "lat": 1, "lon": 2,
                     "audio": {"upload": uid, "name": "x.wav"}})),
     );
     assert_eq!(status, 400, "{err}");
@@ -591,9 +739,15 @@ fn admin_requires_a_valid_access_token() {
     let tmp = tempfile::tempdir().unwrap();
     let addr = serve(settings(&tmp.path().join("a"), &[]), None);
     let c = Client { base: format!("http://{addr}"), agent: agent() };
-    assert_eq!(c.json("GET", "/admin/api/genres", None).0, 503);
+    assert_eq!(c.json("GET", "/admin/api/definitions", None).0, 503);
     assert_eq!(c.json("GET", "/admin/preview/data/recordings.json", None).0, 503);
     assert_eq!(c.json("GET", "/admin/originals/20261215-aaaaaa/audio.wav", None).0, 503);
+    for rest in ["audio", "photos"] {
+        assert_eq!(
+            c.json("POST", &format!("/admin/api/recordings/20261215-aaaaaa/{rest}"), Some(json!({}))).0,
+            503
+        );
+    }
     // 見張り用の /healthz だけは認証なしで答える
     assert_eq!(c.json("GET", "/healthz", None).0, 200);
 
@@ -617,9 +771,9 @@ fn admin_requires_a_valid_access_token() {
         encode(&h, &claims, &key).unwrap()
     };
     let get = |name: &str, value: &str| {
-        c.agent.get(c.url("/admin/api/genres")).header(name, value).call().unwrap().status().as_u16()
+        c.agent.get(c.url("/admin/api/definitions")).header(name, value).call().unwrap().status().as_u16()
     };
-    assert_eq!(c.json("GET", "/admin/api/genres", None).0, 401);
+    assert_eq!(c.json("GET", "/admin/api/definitions", None).0, 401);
     assert_eq!(c.json("GET", "/admin/originals/20261215-aaaaaa/audio.wav", None).0, 401);
     assert_eq!(get("cf-access-jwt-assertion", &token("aud-1")), 200);
     assert_eq!(get("cookie", &format!("a=b; CF_Authorization={}", token("aud-1"))), 200);

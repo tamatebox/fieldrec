@@ -16,24 +16,37 @@ use crate::plan::Overrides;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS recordings (
-    id          TEXT PRIMARY KEY,
-    title       TEXT NOT NULL,
-    genre       TEXT NOT NULL,
-    details     TEXT NOT NULL DEFAULT '{}',
-    tags        TEXT NOT NULL DEFAULT '[]',
-    note        TEXT NOT NULL DEFAULT '',
-    lat         REAL NOT NULL,
-    lon         REAL NOT NULL,
-    place       TEXT NOT NULL DEFAULT '',
-    recorded_on TEXT NOT NULL,
-    audio_file  TEXT NOT NULL,
-    audio_name  TEXT NOT NULL DEFAULT '',
-    duration    REAL,
-    mastering   TEXT NOT NULL DEFAULT '{}',
-    status      TEXT NOT NULL,
-    error       TEXT NOT NULL DEFAULT '',
-    created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    id            TEXT PRIMARY KEY,
+    title         TEXT NOT NULL,
+    -- 音の分類（sources.rs のキーの並び、先頭が主な音）
+    sources       TEXT NOT NULL DEFAULT '[]',
+    details       TEXT NOT NULL DEFAULT '{}',
+    tags          TEXT NOT NULL DEFAULT '[]',
+    note          TEXT NOT NULL DEFAULT '',
+    -- 位置。まだ無ければ NULL
+    lat           REAL,
+    lon           REAL,
+    place         TEXT NOT NULL DEFAULT '',
+    recorded_on   TEXT NOT NULL,
+    -- 原本の音声のファイル名。まだ無ければ ''
+    audio_file    TEXT NOT NULL DEFAULT '',
+    audio_name    TEXT NOT NULL DEFAULT '',
+    duration      REAL,
+    mastering     TEXT NOT NULL DEFAULT '{}',
+    status        TEXT NOT NULL,
+    error         TEXT NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    -- 原本の測定（analysis.rs）。原本は変わらないので使い回す
+    analysis      TEXT NOT NULL DEFAULT '{}',
+    -- 管理画面での上書き（plan.rs の Overrides）
+    plan          TEXT NOT NULL DEFAULT '{}',
+    -- 上げた自分のマスター（MasterFile の並び、古い順）
+    masters       TEXT NOT NULL DEFAULT '[]',
+    -- やり直しの世代
+    rev           INTEGER NOT NULL DEFAULT 0,
+    -- 公開中の MP3 を作った rev。NULL ならまだ公開していない
+    published_rev INTEGER
 );
 CREATE TABLE IF NOT EXISTS photos (
     recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
@@ -46,20 +59,8 @@ CREATE TABLE IF NOT EXISTS photos (
 );
 ";
 
-/// 後から足した列。古い DB には init で足す
-const ADDED_COLUMNS: &[(&str, &str)] = &[
-    // 原本の測定（analysis.rs）。原本は変わらないので使い回す
-    ("analysis", "TEXT NOT NULL DEFAULT '{}'"),
-    // 管理画面での上書き（plan.rs の Overrides）
-    ("plan", "TEXT NOT NULL DEFAULT '{}'"),
-    // 上げた自分のマスター（MasterFile の並び、古い順）
-    ("masters", "TEXT NOT NULL DEFAULT '[]'"),
-    // やり直しの世代
-    ("rev", "INTEGER NOT NULL DEFAULT 0"),
-    // 公開中の MP3 を作った rev。NULL ならまだ公開していない
-    ("published_rev", "INTEGER"),
-];
-
+/// 音声か位置がまだ無い。処理も公開もせず、そろったら処理中にする（start_if_ready）
+pub const WAITING: &str = "waiting";
 pub const PROCESSING: &str = "processing";
 pub const READY: &str = "ready";
 pub const FAILED: &str = "failed";
@@ -68,14 +69,17 @@ pub const FAILED: &str = "failed";
 pub struct Recording {
     pub id: String,
     pub title: String,
-    pub genre: String,
+    /// 音の分類（先頭が主な音）
+    pub sources: Vec<String>,
     pub details: Map<String, Value>,
     pub tags: Vec<String>,
     pub note: String,
-    pub lat: f64,
-    pub lon: f64,
+    /// 位置（まだ無ければ None）
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
     pub place: String,
     pub recorded_on: String,
+    /// 原本の音声のファイル名（まだ無ければ空）
     pub audio_file: String,
     pub audio_name: String,
     pub duration: Option<f64>,
@@ -90,6 +94,12 @@ pub struct Recording {
     pub masters: Vec<MasterFile>,
     pub rev: i64,
     pub published_rev: Option<i64>,
+}
+
+impl Recording {
+    pub fn has_audio(&self) -> bool {
+        !self.audio_file.is_empty()
+    }
 }
 
 /// 自分で仕上げて上げたマスター。原本のフォルダに master-<n>.<拡張子> で置き、消さない。
@@ -123,22 +133,25 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub fn init(path: &Path) -> Result<()> {
-    let conn = open(path)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.execute_batch(SCHEMA)?;
-    let have: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('recordings')")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_>>()?;
-    for (name, decl) in ADDED_COLUMNS {
-        if !have.iter().any(|h| h == name) {
-            conn.execute_batch(&format!("ALTER TABLE recordings ADD COLUMN {name} {decl}"))?;
-            if *name == "published_rev" {
-                // 前からある録音は、処理が終わっていれば公開中
-                conn.execute("UPDATE recordings SET published_rev = rev WHERE status = ?1", [READY])?;
-            }
-        }
+/// 今の形の列。前の形（列が足りない、位置が必須）の DB は読み替えずに断る。形をまとめたときには、
+/// 使っている DB がまだ無かったので、移す手順は持たない
+const COLUMNS: &[&str] = &["sources", "analysis", "plan", "masters", "rev", "published_rev"];
+
+pub fn init(path: &Path) -> std::result::Result<(), String> {
+    let conn = open(path).map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
+    conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    let cols: Vec<(String, bool)> = conn
+        .prepare("SELECT name, \"notnull\" FROM pragma_table_info('recordings')")
+        .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(|e| e.to_string())?;
+    let has = |name: &str| cols.iter().any(|(c, _)| c == name);
+    let lat_optional = cols.iter().any(|(c, notnull)| c == "lat" && !notnull);
+    if !COLUMNS.iter().all(|c| has(c)) || !lat_optional {
+        return Err(format!(
+            "{} は前の形の DB です。読み替えられないので、別の場所で始めてください",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -152,7 +165,7 @@ fn recording(row: &Row) -> Result<Recording> {
     Ok(Recording {
         id: row.get("id")?,
         title: row.get("title")?,
-        genre: row.get("genre")?,
+        sources: json_col(row, "sources")?,
         details: json_col(row, "details")?,
         tags: json_col(row, "tags")?,
         note: row.get("note")?,
@@ -190,10 +203,12 @@ pub fn list(conn: &Connection, status: Option<&str>) -> Result<Vec<Recording>> {
 }
 
 /// 公開中の録音（一度でも MP3 ができたもの）。マスタリングし直している間や、し直しに失敗した後も、
-/// 前の MP3 で公開を続ける。録音日の新しい順。
+/// 前の MP3 で公開を続ける。録音日の新しい順。MP3 は位置がそろってから作るので、位置は必ずあるが、
+/// 地図に出せないものは念のため外す。
 pub fn list_published(conn: &Connection) -> Result<Vec<Recording>> {
     let mut stmt = conn.prepare(
-        "SELECT * FROM recordings WHERE published_rev IS NOT NULL ORDER BY recorded_on DESC, created_at DESC",
+        "SELECT * FROM recordings WHERE published_rev IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL
+         ORDER BY recorded_on DESC, created_at DESC",
     )?;
     stmt.query_map([], recording)?.collect()
 }
@@ -221,13 +236,13 @@ fn to_json<T: Serialize>(v: &T) -> String {
 pub fn insert(conn: &mut Connection, rec: &Recording, pics: &[Photo]) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO recordings (id, title, genre, details, tags, note, lat, lon, place, recorded_on,
+        "INSERT INTO recordings (id, title, sources, details, tags, note, lat, lon, place, recorded_on,
             audio_file, audio_name, duration, mastering, status, error, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             rec.id,
             rec.title,
-            rec.genre,
+            to_json(&rec.sources),
             to_json(&rec.details),
             to_json(&rec.tags),
             rec.note,
@@ -246,29 +261,35 @@ pub fn insert(conn: &mut Connection, rec: &Recording, pics: &[Photo]) -> Result<
         ],
     )?;
     for p in pics {
-        tx.execute(
-            "INSERT INTO photos (recording_id, position, file, name, width, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![rec.id, p.position, p.file, p.name, p.width, p.height],
-        )?;
+        insert_photo(&tx, &rec.id, p)?;
     }
     tx.commit()
 }
 
-/// 画面で直せる項目を書き戻す。remaster のときだけ「処理中」にして rev を上げる。
+pub fn insert_photo(conn: &Connection, id: &str, p: &Photo) -> Result<()> {
+    conn.execute(
+        "INSERT INTO photos (recording_id, position, file, name, width, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, p.position, p.file, p.name, p.width, p.height],
+    )?;
+    Ok(())
+}
+
+/// 画面で直せる項目を書き戻す。remaster のときだけ「処理中」にして rev を上げる（待ちの録音はそのまま。
+/// そろったら start_if_ready が回す）。
 /// 読んだときの状態を書き戻すと、その間にワーカーが書いた ready や failed を消してしまう。
 pub fn save_meta(conn: &Connection, rec: &Recording, remaster: bool) -> Result<()> {
     conn.execute(
-        "UPDATE recordings SET title = ?2, genre = ?3, details = ?4, tags = ?5, note = ?6, lat = ?7,
+        "UPDATE recordings SET title = ?2, sources = ?3, details = ?4, tags = ?5, note = ?6, lat = ?7,
             lon = ?8, place = ?9, recorded_on = ?10,
-            status = CASE WHEN ?11 THEN ?12 ELSE status END,
-            error = CASE WHEN ?11 THEN '' ELSE error END,
-            rev = CASE WHEN ?11 THEN rev + 1 ELSE rev END,
+            status = CASE WHEN ?11 AND status != ?14 THEN ?12 ELSE status END,
+            error = CASE WHEN ?11 AND status != ?14 THEN '' ELSE error END,
+            rev = CASE WHEN ?11 AND status != ?14 THEN rev + 1 ELSE rev END,
             updated_at = ?13
          WHERE id = ?1",
         params![
             rec.id,
             rec.title,
-            rec.genre,
+            to_json(&rec.sources),
             to_json(&rec.details),
             to_json(&rec.tags),
             rec.note,
@@ -278,17 +299,38 @@ pub fn save_meta(conn: &Connection, rec: &Recording, remaster: bool) -> Result<(
             rec.recorded_on,
             remaster,
             PROCESSING,
-            now()
+            now(),
+            WAITING
         ],
     )?;
     Ok(())
 }
 
-/// マスタリングをやり直す（処理中にして rev を上げる）。もう処理中なら何もせず false。
+/// 音声と位置がそろった「待ち」の録音を、処理中にして rev を上げる。回したら true（呼び手が処理に積む）。
+pub fn start_if_ready(conn: &Connection, id: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE recordings SET status = ?2, error = '', rev = rev + 1, updated_at = ?3
+         WHERE id = ?1 AND status = ?4 AND audio_file != '' AND lat IS NOT NULL AND lon IS NOT NULL",
+        params![id, PROCESSING, now(), WAITING],
+    )?;
+    Ok(n == 1)
+}
+
+/// 音声の無い録音に、原本の音声を付ける。もう付いていたら何もせず false。
+pub fn set_audio(conn: &Connection, id: &str, file: &str, name: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE recordings SET audio_file = ?2, audio_name = ?3, updated_at = ?4 WHERE id = ?1 AND audio_file = ''",
+        params![id, file, name, now()],
+    )?;
+    Ok(n == 1)
+}
+
+/// マスタリングをやり直す（処理中にして rev を上げる）。もう処理中か、まだ待ちなら何もせず false。
 pub fn requeue(conn: &Connection, id: &str) -> Result<bool> {
     let n = conn.execute(
-        "UPDATE recordings SET status = ?2, error = '', rev = rev + 1, updated_at = ?3 WHERE id = ?1 AND status != ?2",
-        params![id, PROCESSING, now()],
+        "UPDATE recordings SET status = ?2, error = '', rev = rev + 1, updated_at = ?3
+         WHERE id = ?1 AND status NOT IN (?2, ?4)",
+        params![id, PROCESSING, now(), WAITING],
     )?;
     Ok(n == 1)
 }
@@ -299,24 +341,25 @@ pub fn rev(conn: &Connection, id: &str) -> Result<Option<i64>> {
 }
 
 /// 上書きを保存してマスタリングをやり直す。画面が読んだときの rev（expected_rev）のままのときだけ書き、
-/// 書いたら true。その間に別の画面や処理が変えていたら false（古い画面で上書きしないように）。
+/// 書いたら true。その間に別の画面や処理が変えていたら false（古い画面で上書きしないように）。待ちの録音には書かない。
 pub fn set_plan(conn: &Connection, id: &str, expected_rev: i64, plan: &Overrides) -> Result<bool> {
     let n = conn.execute(
         "UPDATE recordings SET plan = ?3, status = ?4, error = '', rev = rev + 1, updated_at = ?5
-         WHERE id = ?1 AND rev = ?2",
-        params![id, expected_rev, to_json(plan), PROCESSING, now()],
+         WHERE id = ?1 AND rev = ?2 AND status != ?6",
+        params![id, expected_rev, to_json(plan), PROCESSING, now(), WAITING],
     )?;
     Ok(n == 1)
 }
 
 /// 自分のマスターを足し、それを使ってやり直す。1 つの文で足すので、2 つ同時に上げても両方残る。
+/// 待ちの録音には足さない。
 pub fn add_master(conn: &Connection, id: &str, m: &MasterFile) -> Result<bool> {
     let n = conn.execute(
         "UPDATE recordings SET masters = json_insert(masters, '$[#]', json(?2)),
             plan = json_set(plan, '$.use_master', json('true')),
             status = ?3, error = '', rev = rev + 1, updated_at = ?4
-         WHERE id = ?1",
-        params![id, to_json(m), PROCESSING, now()],
+         WHERE id = ?1 AND status != ?5",
+        params![id, to_json(m), PROCESSING, now(), WAITING],
     )?;
     Ok(n == 1)
 }
@@ -367,12 +410,12 @@ pub(crate) mod tests {
         let rec = Recording {
             id: "20261215-000001".into(),
             title: "t".into(),
-            genre: "nature".into(),
+            sources: vec!["biophony".into()],
             details: Map::new(),
             tags: vec![],
             note: String::new(),
-            lat: 1.0,
-            lon: 2.0,
+            lat: Some(1.0),
+            lon: Some(2.0),
             place: String::new(),
             recorded_on: "2026-12-15".into(),
             audio_file: "audio.wav".into(),
@@ -404,8 +447,8 @@ pub(crate) mod tests {
         save_meta(&conn, &rec, false).unwrap();
         let now = get(&conn, &rec.id).unwrap().unwrap();
         assert_eq!((now.title.as_str(), now.status.as_str(), now.rev), ("直した", READY, 0));
-        // ジャンルを変えたときだけ処理中に戻し、rev を上げる
-        rec.genre = "music".into();
+        // 使う型が変わるときだけ処理中に戻し、rev を上げる
+        rec.sources = vec!["radio".into()];
         save_meta(&conn, &rec, true).unwrap();
         let now = get(&conn, &rec.id).unwrap().unwrap();
         assert_eq!((now.status.as_str(), now.rev), (PROCESSING, 1));
@@ -414,8 +457,8 @@ pub(crate) mod tests {
     #[test]
     fn a_result_for_an_old_rev_is_not_written() {
         let (_dir, conn, mut rec) = setup();
-        // rev 0 で処理している間に、ジャンルが変わった（rev 1）
-        rec.genre = "music".into();
+        // rev 0 で処理している間に、主な音が変わった（rev 1）
+        rec.sources = vec!["radio".into()];
         save_meta(&conn, &rec, true).unwrap();
         assert!(!set_ready(&conn, &rec.id, 0, 8.0, &json!({})).unwrap());
         assert!(!set_failed(&conn, &rec.id, 0, "x").unwrap());
@@ -484,24 +527,70 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_old_database_gets_the_new_columns() {
+    fn a_waiting_recording_starts_once_it_has_audio_and_a_location() {
+        let (_dir, mut conn, mut rec) = setup();
+        // 写真だけで登録した録音（音声も位置も無い）
+        rec.id = "20261215-000002".into();
+        (rec.audio_file, rec.lat, rec.lon, rec.status) = (String::new(), None, None, WAITING.into());
+        insert(&mut conn, &rec, &[]).unwrap();
+        assert!(!start_if_ready(&conn, &rec.id).unwrap());
+        // 待ちの間は、やり直しも上書きも自分のマスターも受けない。型が変わる編集でも処理に回さない
+        assert!(!requeue(&conn, &rec.id).unwrap());
+        assert!(!set_plan(&conn, &rec.id, 0, &Overrides::default()).unwrap());
+        let m = MasterFile { file: "master-1.wav".into(), name: String::new(), uploaded_at: 0 };
+        assert!(!add_master(&conn, &rec.id, &m).unwrap());
+        rec.lat = Some(18.8);
+        rec.lon = Some(98.9);
+        save_meta(&conn, &rec, true).unwrap();
+        let now = get(&conn, &rec.id).unwrap().unwrap();
+        assert_eq!((now.status.as_str(), now.rev, now.lat), (WAITING, 0, Some(18.8)));
+        assert!(!start_if_ready(&conn, &rec.id).unwrap(), "音声がまだ無い");
+        // 音声は 1 度だけ付く。そろったら処理中にして rev を上げる（2 度目は何もしない）
+        assert!(set_audio(&conn, &rec.id, "audio.wav", "261215_0001.WAV").unwrap());
+        assert!(!set_audio(&conn, &rec.id, "audio-1.wav", "other.wav").unwrap());
+        assert!(start_if_ready(&conn, &rec.id).unwrap());
+        assert!(!start_if_ready(&conn, &rec.id).unwrap());
+        let now = get(&conn, &rec.id).unwrap().unwrap();
+        assert_eq!(
+            (now.status.as_str(), now.rev, now.audio_file.as_str(), now.audio_name.as_str()),
+            (PROCESSING, 1, "audio.wav", "261215_0001.WAV")
+        );
+        // 待ちのときに読んだ編集でも、書くときに処理が始まっていれば、型の変わる編集はやり直しになる
+        rec.sources = vec!["radio".into()];
+        save_meta(&conn, &rec, true).unwrap();
+        let now = get(&conn, &rec.id).unwrap().unwrap();
+        assert_eq!((now.status.as_str(), now.rev, now.audio_file.as_str()), (PROCESSING, 2, "audio.wav"));
+    }
+
+    #[test]
+    fn only_recordings_with_a_location_are_listed_as_published() {
+        let (_dir, conn, rec) = setup();
+        assert!(set_ready(&conn, &rec.id, 0, 8.0, &json!({})).unwrap());
+        assert_eq!(list_published(&conn).unwrap().len(), 1);
+        conn.execute("UPDATE recordings SET lat = NULL WHERE id = ?1", [&rec.id]).unwrap();
+        assert!(list_published(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_old_database_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.sqlite3");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.execute(
-            "INSERT INTO recordings (id, title, genre, lat, lon, recorded_on, audio_file, status, created_at, updated_at)
-             VALUES ('20261215-000001', 't', 'nature', 0, 0, '2026-12-15', 'audio.wav', 'ready', 0, 0),
-                    ('20261215-000002', 't', 'nature', 0, 0, '2026-12-15', 'audio.wav', 'failed', 0, 0)",
-            [],
-        )
-        .unwrap();
-        drop(conn);
+        // 前の形：位置が必須で、後から足した列が無い
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE recordings (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, genre TEXT NOT NULL,
+                    lat REAL NOT NULL, lon REAL NOT NULL, recorded_on TEXT NOT NULL,
+                    audio_file TEXT NOT NULL, status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+            )
+            .unwrap();
+        let err = init(&path).unwrap_err();
+        assert!(err.contains("前の形"), "{err}");
+        // 今の形は 2 回開いても通る
+        let path = dir.path().join("new.sqlite3");
         init(&path).unwrap();
-        init(&path).unwrap(); // 2 回目は何もしない
-        let conn = open(&path).unwrap();
-        let ready = get(&conn, "20261215-000001").unwrap().unwrap();
-        assert_eq!((ready.rev, ready.published_rev, ready.plan), (0, Some(0), Overrides::default()));
-        assert_eq!(get(&conn, "20261215-000002").unwrap().unwrap().published_rev, None);
+        init(&path).unwrap();
     }
 }

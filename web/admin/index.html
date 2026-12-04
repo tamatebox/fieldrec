@@ -12,8 +12,10 @@
 <main>
   <form id="form" novalidate>
     <h2 id="form-title">録音を足す</h2>
+    <p id="waiting" class="hint waiting" hidden></p>
 
-    <fieldset id="genres" class="genres"></fieldset>
+    <fieldset id="main-source" class="sources"></fieldset>
+    <fieldset id="other-sources" class="chips" hidden></fieldset>
     <div id="fields"></div>
 
     <label>タイトル <input name="title" maxlength="120" autocomplete="off"></label>
@@ -23,7 +25,7 @@
     </div>
 
     <div class="picker">
-      <p class="hint">位置：地図をクリックして印を置く（印はドラッグで動かせる）。写真に位置情報があれば、そこを入れる</p>
+      <p class="hint">位置：地図をクリックして印を置く（印はドラッグで動かせる）。写真に位置情報があれば、そこを入れる。後から足してもよい</p>
       <div id="pick-map"></div>
       <div class="row">
         <label class="grow">緯度, 経度 <input name="coords" inputmode="decimal" autocomplete="off"
@@ -37,8 +39,9 @@
     <label>メモ <textarea name="note" rows="3" maxlength="4000"></textarea></label>
 
     <div id="files">
-      <label>音声ファイル <input type="file" name="audio" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
-      <label>写真（10 枚まで） <input type="file" name="photos" accept="image/*" multiple></label>
+      <p id="files-hint" class="hint">音声と写真は、どちらか一方だけでも登録できる（もう一方は「編集」で足す）。音声と位置がそろうと、マスタリングして公開する</p>
+      <label id="audio-field">音声ファイル（ファイル名の頭の日付を録音日に入れる） <input type="file" name="audio" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
+      <label>写真（合わせて 10 枚まで） <input type="file" name="photos" accept="image/*" multiple></label>
       <div id="previews" class="previews"></div>
     </div>
 
@@ -49,13 +52,16 @@
         <label class="radio"><input type="radio" name="source" value="auto"> 原本から自動で作る</label>
         <label class="radio"><input type="radio" name="source" value="master"> 自分のマスター（いちばん新しいもの）を、手を入れずに公開する</label>
       </div>
+      <fieldset id="profiles" class="choices">
+        <legend>マスタリングの型</legend>
+      </fieldset>
       <div class="row">
         <label>頭を切る（秒） <input name="trim_start" inputmode="decimal" autocomplete="off"></label>
         <label>終わりを切る（秒） <input name="trim_end" inputmode="decimal" autocomplete="off"></label>
         <label>目標の音量（LUFS） <input name="target_lufs" inputmode="decimal" autocomplete="off"></label>
         <label>リミッターで削ってよい量（dB） <input name="max_limit_db" inputmode="decimal" autocomplete="off"></label>
       </div>
-      <p class="hint">空欄はジャンルの既定。切る長さは原本の頭と終わりから数える（原本は切らない）</p>
+      <p class="hint">空欄は型の既定。切る長さは原本の頭と終わりから数える（原本は切らない）。おすすめは保存した分類と種類から決まる。「おすすめに従う」にしておくと、分類を直したときにおすすめに合わせて変わる</p>
       <div class="actions">
         <button type="button" id="use-suggestion" hidden>切る候補を入れる</button>
         <button type="button" id="plan-reset">既定に戻す</button>

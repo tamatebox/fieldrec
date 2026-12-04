@@ -1,19 +1,20 @@
 //! fieldrec：フィールド録音をアップロードし、地球儀の地図から探して聴ける web アプリ。
 //!
-//! - 管理画面（本人だけ）：録音と写真を分割アップロードし、ジャンル・タグ・場所を付ける
-//! - 受け取ったら、測って（analysis）、決めて（plan）、ジャンルごとのルールで軽くマスタリングして
-//!   MP3 にし、作った MP3 を測って確かめる（mastering、ffmpeg）
+//! - 管理画面（本人だけ）：録音と写真を分割アップロードし、音の分類・タグ・場所を付ける
+//! - 受け取ったら、測って（analysis）、決めて（plan）、マスタリングの型（profiles）のルールで
+//!   軽くマスタリングして MP3 にし、作った MP3 を測って確かめる（mastering、ffmpeg）
 //! - 公開ページは静的ファイルだけ。サーバーは一覧の JSON を書き直すだけ
 
 pub mod analysis;
 pub mod auth;
 pub mod config;
 pub mod db;
-pub mod genres;
 pub mod mastering;
 pub mod plan;
+pub mod profiles;
 pub mod publish;
 pub mod records;
+pub mod sources;
 pub mod web;
 pub mod worker;
 

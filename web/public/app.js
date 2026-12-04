@@ -27,10 +27,10 @@ function fill(node, ...children) {
   node.replaceChildren(...children.flat().filter((c) => c != null && c !== false));
 }
 
-let defs = { order: [], genres: {} };
+let defs = { order: [], sources: {}, shared: [] };
 let all = [];
 let byId = new Map();
-let genreFilter = 'all';
+let sourceFilter = 'all';
 let tagFilter = null;
 let selected = null;
 let listOpen = false; // 一覧を開いているか（詳細を閉じると、この状態に戻る）
@@ -39,7 +39,9 @@ let peek = null; // 点に乗せたときの小さな表示（マウスのある
 let spinning = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let lastListKey = '';
 
-const genreOf = (r) => defs.genres[r.genre] || { label: r.genre, color: '#888', fields: [] };
+// 音の分類。録音には主な音（先頭）と、ほかに聞こえる音が付いている。点の色は主な音で決まる
+const sourceOf = (key) => defs.sources[key] || { label: key, color: '#888', fields: [] };
+const mainOf = (r) => sourceOf(r.sources[0]);
 
 function fmtDuration(sec) {
   const s = Math.round(sec);
@@ -54,8 +56,9 @@ function fmtDate(d) {
   return `${y}年${Number(m)}月${Number(day)}日`;
 }
 
+// 分類の絞り込みは、主な音でもほかに聞こえる音でも、どれかに当たれば出す
 function filtered() {
-  return all.filter((r) => (genreFilter === 'all' || r.genre === genreFilter)
+  return all.filter((r) => (sourceFilter === 'all' || r.sources.includes(sourceFilter))
     && (!tagFilter || r.tags.includes(tagFilter)));
 }
 
@@ -65,7 +68,7 @@ function toGeoJSON(list) {
     features: list.map((r) => ({
       type: 'Feature',
       geometry: { type: 'Point', coordinates: [r.lon, r.lat] },
-      properties: { id: r.id, genre: r.genre },
+      properties: { id: r.id, main: r.sources[0] },
     })),
   };
 }
@@ -73,8 +76,8 @@ function toGeoJSON(list) {
 // ---- 地図 ----
 
 function colorExpression() {
-  const pairs = defs.order.flatMap((k) => [k, defs.genres[k].color]);
-  return pairs.length ? ['match', ['get', 'genre'], ...pairs, '#888'] : '#888';
+  const pairs = defs.order.flatMap((k) => [k, defs.sources[k].color]);
+  return pairs.length ? ['match', ['get', 'main'], ...pairs, '#888'] : '#888';
 }
 
 function highlight() {
@@ -139,7 +142,7 @@ function showPeek(e) {
   const f = e.features[0];
   const r = byId.get(f.properties.id);
   if (!r) return;
-  const g = genreOf(r);
+  const g = mainOf(r);
   peek.setLngLat(f.geometry.coordinates).setDOMContent(el('div', { class: 'peek-body' },
     r.photos[0] ? el('img', { src: r.photos[0].thumb, alt: '' }) : null,
     el('strong', {}, r.title),
@@ -195,14 +198,14 @@ function initMap() {
 
 function renderFilters() {
   const btn = (key, label, color) => el('button', {
-    class: `filter${genreFilter === key ? ' on' : ''}`,
+    class: `filter${sourceFilter === key ? ' on' : ''}`,
     style: color ? `--c:${color}` : null,
-    'aria-pressed': genreFilter === key ? 'true' : 'false',
-    onclick: () => { genreFilter = key; renderFilters(); update(); },
+    'aria-pressed': sourceFilter === key ? 'true' : 'false',
+    onclick: () => { sourceFilter = key; renderFilters(); update(); },
   }, color ? el('span', { class: 'dot' }) : null, label);
   fill($('#filters'), 
     btn('all', 'すべて'),
-    ...defs.order.map((k) => btn(k, defs.genres[k].label, defs.genres[k].color)),
+    ...defs.order.map((k) => btn(k, defs.sources[k].label, defs.sources[k].color)),
     tagFilter ? el('button', { class: 'filter on tag-filter', title: 'タグの絞り込みを外す', onclick: () => setTag(null) }, `#${tagFilter} ×`) : null,
   );
 }
@@ -230,7 +233,7 @@ function inView() {
 }
 
 function card(r) {
-  const g = genreOf(r);
+  const g = mainOf(r);
   const p = r.photos[0];
   return el('li', {}, el('button', { class: 'card', onclick: () => open(r.id, { fly: true }) },
     p ? el('img', { src: p.thumb, alt: '', loading: 'lazy', width: 96, height: 72 })
@@ -248,7 +251,7 @@ function renderList() {
   const items = inView();
   $('#list-toggle').textContent = all.length ? `一覧（${items.length} 件）` : '一覧';
   if (!listOpen || !$('#detail').hidden) return;
-  const key = `${genreFilter}|${tagFilter}|${items.map((r) => r.id).join(',')}`;
+  const key = `${sourceFilter}|${tagFilter}|${items.map((r) => r.id).join(',')}`;
   if (key === lastListKey) return;
   lastListKey = key;
   $('#count').textContent = all.length === 0
@@ -291,9 +294,9 @@ function gallery(photos) {
 }
 
 function renderDetail(r) {
-  const g = genreOf(r);
   const rows = [];
-  for (const f of g.fields) {
+  // 共通の項目、続いて付いている分類の項目
+  for (const f of [...defs.shared, ...r.sources.flatMap((k) => sourceOf(k).fields)]) {
     const v = r.details[f.key];
     if (v == null) continue;
     rows.push(el('dt', {}, f.label), el('dd', {}, [].concat(v).join('、')));
@@ -307,8 +310,10 @@ function renderDetail(r) {
     el('button', { class: 'back', onclick: close }, listOpen ? '← 一覧へ' : '← 地図へ'),
     r.photos.length ? gallery(r.photos) : null,
     el('h2', {}, r.title),
-    el('p', { class: 'meta' },
-      el('span', { class: 'dot', style: `--c:${g.color}` }), g.label, ' · ', fmtDate(r.date),
+    // 主な音、続いてほかに聞こえる音。点と名前は折り返しで離さない
+    el('p', { class: 'meta' }, r.sources.flatMap((k, i) => [i ? '・' : null, el('span', { class: 'src' },
+      el('span', { class: 'dot', style: `--c:${sourceOf(k).color}` }), sourceOf(k).label)])),
+    el('p', { class: 'meta' }, fmtDate(r.date),
       r.place ? ` · ${r.place}` : '', r.duration ? ` · ${fmtDuration(r.duration)}` : ''),
     audio,
     rows.length ? el('dl', { class: 'fields' }, rows) : null,
@@ -363,7 +368,7 @@ async function load() {
     if (!r.ok) throw new Error(`${path}: ${r.status}`);
     return r.json();
   });
-  const [g, data] = await Promise.all([get('data/genres.json'), get('data/recordings.json')]);
+  const [g, data] = await Promise.all([get('data/definitions.json'), get('data/recordings.json')]);
   defs = g;
   all = data.features.map((f) => ({
     ...f.properties, lon: f.geometry.coordinates[0], lat: f.geometry.coordinates[1],
