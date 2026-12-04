@@ -127,3 +127,24 @@ progress { width: 100%; }
   .top h1 { margin-bottom: 4px; }
   .item .buttons { grid-column: 1 / -1; display: flex; }
 }
+
+/* タグ：1 つずつの札と、前に使ったタグの候補 */
+.tags-field { display: grid; gap: 4px; position: relative; }
+.tag-box {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 8px;
+  border: 1px solid var(--line); border-radius: 8px; cursor: text; background: #fff;
+}
+.tag-box:focus-within { border-color: var(--accent); }
+#tag-input { flex: 1 1 180px; width: auto; border: 0; padding: 3px 2px; outline: none; }
+.tag-chip {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px 2px 2px 10px; border-radius: 999px;
+  background: var(--bg); border: 1px solid var(--line); font-size: 14px;
+}
+.tag-chip button { padding: 0 6px; border: 0; background: none; line-height: 20px; color: var(--muted); }
+.suggest {
+  position: absolute; top: 100%; left: 0; right: 0; z-index: 5; margin: 2px 0 0; padding: 4px; list-style: none;
+  background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 12px rgba(31, 35, 40, .12);
+}
+.suggest li { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+.suggest li.on, .suggest li:hover { background: var(--bg); }
+.suggest .n { color: var(--muted); font-size: 12px; }

@@ -58,28 +58,40 @@ fn text(value: Option<&str>, limit: usize, label: &str, required: bool) -> Resul
     Ok(t)
 }
 
+/// タグの重なりを見る形：大文字小文字と、カタカナ・ひらがなを区別しない。
+/// 全角半角（NFKC）は画面が送る前にそろえる（サーバーは Unicode の表を持たない）
+fn tag_key(t: &str) -> String {
+    t.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'ァ'..='ヶ' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// タグを並べ直す。区切りはカンマ（`,` `、` `，`）だけで、スペースはタグの中に残す（「dawn chorus」）。
+/// 頭の # を外し、続くスペースは 1 つにする。重なり（tag_key が同じ）は先のものを残す
 pub fn normalize_tags(value: Option<&Value>) -> Result<Vec<String>, String> {
     let raw: Vec<String> = match value {
         None | Some(Value::Null) => vec![],
-        Some(Value::String(s)) => {
-            s.split(|c: char| c == ',' || c == '、' || c.is_whitespace()).map(String::from).collect()
-        }
+        Some(Value::String(s)) => s.split([',', '、', '，']).map(String::from).collect(),
         Some(Value::Array(items)) => items
             .iter()
             .map(|v| v.as_str().map(String::from).ok_or("タグは文字で渡してください".to_string()))
             .collect::<Result<_, _>>()?,
-        Some(_) => return Err("タグはリストか、カンマ・スペース区切りの文字で渡してください".into()),
+        Some(_) => return Err("タグはリストか、カンマ区切りの文字で渡してください".into()),
     };
     let mut out: Vec<String> = Vec::new();
     for t in raw {
-        let t = t.trim().trim_start_matches(['#', '＃']).trim().to_string();
+        let t = t.trim().trim_start_matches(['#', '＃']).split_whitespace().collect::<Vec<_>>().join(" ");
         if t.is_empty() {
             continue;
         }
         if t.chars().count() > TAG_MAX {
             return Err(format!("タグは 1 つ {TAG_MAX} 文字までです"));
         }
-        if !out.contains(&t) {
+        if !out.iter().any(|o| tag_key(o) == tag_key(&t)) {
             out.push(t);
         }
     }
@@ -254,7 +266,7 @@ mod tests {
             title: Some(" 夜明けの森 ".into()),
             sources: Some(vec!["biophony".into(), "geophony".into()]),
             details: Some(json!({"scene": ["森"], "species": "オオルリ"})),
-            tags: Some(json!("#dawn, 鳥　朝")),
+            tags: Some(json!("#dawn, 鳥、Dawn，dawn　 chorus, トリ, とり")),
             recorded_on: Some("2026-12-15".into()),
             lat: Some(18.7883),
             lon: Some(98.9853),
@@ -266,7 +278,8 @@ mod tests {
     fn validates_a_new_recording() {
         let m = validate_new(&input()).unwrap();
         assert_eq!(m.title, "夜明けの森");
-        assert_eq!(m.tags, vec!["dawn", "鳥", "朝"]);
+        // カンマで区切り、スペースは中に残す。大文字小文字、カタカナとひらがなの違いは同じタグとして先を残す
+        assert_eq!(m.tags, vec!["dawn", "鳥", "dawn chorus", "トリ"]);
         assert_eq!(m.sources, vec!["biophony", "geophony"]);
         assert_eq!(Value::Object(m.details), json!({"scene": ["森"], "species": "オオルリ"}));
         assert!(validate_new(&MetaInput { sources: None, ..input() }).is_err());

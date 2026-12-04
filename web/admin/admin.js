@@ -187,6 +187,136 @@ function renderFields() {
   }));
 }
 
+// ---- タグ（1 つずつ入れる。前に使ったタグを候補に出し、同じタグは前の書き方にそろえる） ----
+
+const TAG_MAX = 40; // records::TAG_MAX と同じ
+const TAGS_MAX = 20; // records::TAGS_MAX と同じ
+const tagInput = $('#tag-input');
+let tags = []; // 付けるタグ
+let suggestions = []; // 出している候補 { tag, count }
+let active = -1; // 矢印で選んでいる候補
+
+// 全角半角をそろえ、頭の # を外し、続くスペースを 1 つにする（スペースはタグの中に残す：「dawn chorus」）
+const cleanTag = (t) => t.normalize('NFKC').replace(/^[#\s]+/, '').trim().split(/\s+/).join(' ');
+
+// 前に使ったタグ。重なりを見る形（fold：大文字小文字、カタカナとひらがなを区別しない）ごとに、
+// いちばん多く使った書き方と、使った録音の数
+function pastTags() {
+  const byKey = new Map();
+  for (const r of items) {
+    for (const t of r.tags) {
+      const k = fold(t);
+      const e = byKey.get(k) || { spellings: new Map(), count: 0 };
+      e.count += 1;
+      e.spellings.set(t, (e.spellings.get(t) || 0) + 1);
+      byKey.set(k, e);
+    }
+  }
+  const out = new Map();
+  for (const [k, e] of byKey) {
+    const [tag] = [...e.spellings].sort((a, b) => b[1] - a[1])[0];
+    out.set(k, { tag, count: e.count });
+  }
+  return out;
+}
+
+// タグを 1 つ足す。前に使ったタグと同じなら、その書き方にする。だめなら理由を返す
+function addTag(text) {
+  const t = cleanTag(text);
+  if (!t) return '';
+  const k = fold(t);
+  if (tags.some((x) => fold(x) === k)) return ''; // もう付いている
+  if (tags.length >= TAGS_MAX) return `タグは ${TAGS_MAX} 個までです`;
+  const tag = pastTags().get(k)?.tag || t;
+  if ([...tag].length > TAG_MAX) return `タグは 1 つ ${TAG_MAX} 文字までです`;
+  tags.push(tag);
+  renderTags();
+  return '';
+}
+
+function renderTags() {
+  for (const c of $('#tag-box').querySelectorAll('.tag-chip')) c.remove();
+  tagInput.before(...tags.map((t, i) => el('span', { class: 'tag-chip' }, t,
+    el('button', {
+      type: 'button', title: '外す', 'aria-label': `${t} を外す`,
+      onclick: () => { tags.splice(i, 1); renderTags(); tagInput.focus(); },
+    }, '×'))));
+}
+
+// 候補：入れかけの文字で始まるもの、次に含むもの。それぞれ使った数の多い順に 8 つまで。空なら多い順
+function showSuggestions() {
+  const q = fold(cleanTag(tagInput.value));
+  const have = new Set(tags.map(fold));
+  const rank = (k) => (k.startsWith(q) ? 0 : k.includes(q) ? 1 : 2);
+  suggestions = [...pastTags()]
+    .filter(([k]) => !have.has(k) && rank(k) < 2)
+    .sort(([ka, a], [kb, b]) => rank(ka) - rank(kb) || b.count - a.count)
+    .slice(0, 8)
+    .map(([, e]) => e);
+  active = -1;
+  renderSuggestions();
+}
+
+function renderSuggestions() {
+  const list = $('#tag-suggest');
+  const open = suggestions.length > 0 && document.activeElement === tagInput;
+  list.hidden = !open;
+  tagInput.setAttribute('aria-expanded', String(open));
+  list.replaceChildren(...suggestions.map((e, i) => el('li', {
+    id: `tag-opt-${i}`, role: 'option', class: i === active ? 'on' : null, 'aria-selected': String(i === active),
+    // 押しても入力欄から外れないように（外れると候補が閉じる）
+    onmousedown: (ev) => { ev.preventDefault(); pickTag(e.tag); },
+  }, e.tag, el('span', { class: 'n' }, String(e.count)))));
+  if (active >= 0) tagInput.setAttribute('aria-activedescendant', `tag-opt-${active}`);
+  else tagInput.removeAttribute('aria-activedescendant');
+}
+
+function pickTag(text) {
+  const err = addTag(text);
+  if (err) message(err, true);
+  else tagInput.value = '';
+  showSuggestions();
+}
+
+// カンマ（、，も）で確定する。変換中は待ち、確定したときに見る
+function splitTyped() {
+  const parts = tagInput.value.split(/[,、，]/);
+  const rest = parts.pop();
+  let i = 0;
+  for (; i < parts.length; i++) {
+    const err = addTag(parts[i]);
+    if (err) { message(err, true); break; }
+  }
+  if (parts.length) tagInput.value = [...parts.slice(i), rest].join(',');
+  showSuggestions();
+}
+
+tagInput.addEventListener('input', (e) => { if (!e.isComposing) splitTyped(); });
+tagInput.addEventListener('compositionend', splitTyped);
+tagInput.addEventListener('focus', showSuggestions);
+tagInput.addEventListener('blur', renderSuggestions);
+tagInput.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.keyCode === 229) return; // 変換中の Enter は変換の確定
+  const n = suggestions.length;
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && n) {
+    e.preventDefault();
+    active = e.key === 'ArrowDown' ? (active + 1) % n : (active <= 0 ? n - 1 : active - 1);
+    renderSuggestions();
+  } else if (e.key === 'Enter') {
+    e.preventDefault(); // フォームを送らない
+    pickTag(suggestions[active]?.tag ?? tagInput.value);
+  } else if (e.key === 'Escape' && n) {
+    suggestions = [];
+    active = -1; // 閉じた候補を Enter で選ばないように
+    renderSuggestions();
+  } else if (e.key === 'Backspace' && tagInput.value === '' && tags.length) {
+    tags.pop();
+    renderTags();
+    showSuggestions();
+  }
+});
+$('#tag-box').addEventListener('click', (e) => { if (e.target === e.currentTarget) tagInput.focus(); });
+
 // ---- 場所 ----
 
 const validPoint = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon)
@@ -599,9 +729,15 @@ function collectMeta() {
     if (v == null || v === '' || (Array.isArray(v) && v.length === 0)) continue;
     d[f.key] = v;
   }
+  // 入れかけのタグも付ける（Enter を押し忘れても消えない）
+  if (tagInput.value.trim()) {
+    const err = addTag(tagInput.value);
+    if (err) throw new Error(err);
+    tagInput.value = '';
+  }
   const meta = {
     title, sources, details: d,
-    tags: inputs.tags.value, note: inputs.note.value, place: inputs.place.value.trim(),
+    tags, note: inputs.note.value, place: inputs.place.value.trim(),
     recorded_on: inputs.recorded_on.value,
   };
   // 位置は後からでもよい（音声と位置がそろうと公開する）
@@ -626,6 +762,8 @@ function resetForm() {
   form.reset();
   sources = [];
   details = {};
+  tags = [];
+  renderTags();
   clearPhotos();
   clearPoint();
   $('#photo-pos').hidden = true;
@@ -652,7 +790,8 @@ function startEdit(r) {
   inputs.title.value = r.title;
   inputs.recorded_on.value = r.recorded_on;
   inputs.place.value = r.place;
-  inputs.tags.value = r.tags.join(' ');
+  tags = [...r.tags];
+  renderTags();
   inputs.note.value = r.note;
   setPoint(r.lat, r.lon, { fly: true });
   $('#cancel').hidden = false;

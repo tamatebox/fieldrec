@@ -46,7 +46,14 @@
       </div>
     </div>
 
-    <label>タグ <input name="tags" placeholder="スペースかカンマで区切る" autocomplete="off"></label>
+    <div class="tags-field">
+      <label for="tag-input">タグ</label>
+      <div id="tag-box" class="tag-box">
+        <input id="tag-input" autocomplete="off" placeholder="入れて Enter（前に使ったタグが候補に出る）"
+          role="combobox" aria-autocomplete="list" aria-controls="tag-suggest" aria-expanded="false">
+      </div>
+      <ul id="tag-suggest" class="suggest" role="listbox" hidden></ul>
+    </div>
     <label>メモ <textarea name="note" rows="3" maxlength="4000"></textarea></label>
 
     <div id="files">

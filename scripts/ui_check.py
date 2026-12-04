@@ -1,4 +1,4 @@
-"""画面の通しの確認：管理画面でアップロード → 公開ページの地球儀・詳細・絞り込み・編集への入り口 → スマホの幅
+"""画面の通しの確認：管理画面でアップロード（タグの札と候補を含む） → 公開ページの地球儀・詳細・絞り込み・編集への入り口 → スマホの幅
 → 編集で聴く・マスタリングの上書き → 写真が先・音声が先の登録 → 一覧の検索と絞り込み・切る候補。
 
 scripts/ui-check.sh から呼ぶ。引数：サーバーの URL、素材のディレクトリ、スクリーンショットの置き場所。
@@ -140,7 +140,13 @@ with sync_playwright() as p:
     page.fill("#fields input[placeholder*='オオルリ']", "オオルリ")
     page.fill("input[name=title]", "夜明けの森")
     page.fill("input[name=place]", "Doi Suthep, Chiang Mai")
-    page.fill("input[name=tags]", "dawn 鳥, タイ")
+    # タグは 1 つずつ：Enter かカンマで確定する。入れかけの分は送るときに付ける
+    page.fill("#tag-input", "dawn")
+    page.press("#tag-input", "Enter")
+    page.fill("#tag-input", "鳥,")
+    page.fill("#tag-input", "タイ")
+    check(page.evaluate("tags") == ["dawn", "鳥"] and page.input_value("#tag-input") == "タイ",
+          "タグは Enter かカンマで 1 つずつ札になる")
     page.fill("textarea[name=note]", "寺の上の森。\n5 時半ごろから鳥が増える。")
     page.wait_for_timeout(2500)
     page.locator("#pick-map canvas").click(position={"x": 420, "y": 140})
@@ -196,6 +202,8 @@ with sync_playwright() as p:
     check(page.url.endswith(f"#/edit/{rid}") and page.is_visible("#view-form") and page.is_visible("#back"),
           "「編集」で、その録音の編集の画面になる（一覧へ戻るリンクがある）")
     check(page.input_value("input[name=coords]") == f"{LAT}, {LON}", "編集のときに位置が戻る")
+    check(page.evaluate("tags") == ["dawn", "鳥", "タイ"] and page.locator("#tag-box .tag-chip").count() == 3,
+          "編集のときにタグが札で戻る（入れかけだったタグも付いている）")
     check(main.locator(".on").inner_text() == "生きもの"
           and other.get_by_role("button", name="自然現象").get_attribute("aria-pressed") == "true",
           "編集のときに主な音とほかに聞こえる音が戻る")
@@ -418,6 +426,37 @@ with sync_playwright() as p:
     # 写真が先（スマホから）：写真の位置と撮った日が入る。音声が無いので音声待ち
     main.get_by_role("button", name="生きもの").click()
     page.fill("input[name=title]", "写真が先")
+    # タグの候補は前に使ったタグから。カタカナのタグを、ひらがなで探せる
+    page.click("#tag-input")
+    check(page.is_visible("#tag-suggest") and page.locator("#tag-suggest li").count() == 3,
+          "タグの欄に入ると、前に使ったタグが候補に出る")
+    page.fill("#tag-input", "た")
+    check(page.locator("#tag-suggest li").first.inner_text().startswith("タイ"), "ひらがなで、カタカナのタグが候補に出る")
+    page.press("#tag-input", "ArrowDown")
+    page.press("#tag-input", "Enter")
+    check(page.evaluate("tags") == ["タイ"] and page.input_value("#tag-input") == "", "矢印と Enter で候補を選べる")
+    page.locator(".tag-chip", has_text="タイ").get_by_role("button").click()
+    check(page.evaluate("tags") == [], "札の × で外せる")
+    page.fill("#tag-input", "Dawn")
+    page.press("#tag-input", "Enter")
+    check(page.evaluate("tags") == ["dawn"], "前に使ったタグと大文字小文字だけ違えば、前の書き方にそろう")
+    page.fill("#tag-input", "ｄａｗｎ　ｃｈｏｒｕｓ，")
+    check(page.evaluate("tags") == ["dawn", "dawn chorus"], "全角は半角にそろい、スペースはタグの中に残る（全角のカンマでも確定）")
+    page.fill("#tag-input", "たい")
+    page.press("#tag-input", "Enter")
+    check(page.evaluate("tags")[-1] == "タイ", "ひらがなで入れても、前に使ったカタカナの書き方にそろう")
+    page.press("#tag-input", "Backspace")
+    check(page.evaluate("tags") == ["dawn", "dawn chorus"], "空の欄で Backspace を押すと、最後のタグを外す")
+    page.fill("#tag-input", "た")
+    page.press("#tag-input", "ArrowDown")
+    page.press("#tag-input", "Escape")
+    check(page.is_hidden("#tag-suggest"), "Escape で候補を閉じる")
+    page.press("#tag-input", "Enter")
+    check(page.evaluate("tags") == ["dawn", "dawn chorus", "た"],
+          "候補を選んでから Escape で閉じると、Enter は入れた文字をそのまま札にする")
+    page.press("#tag-input", "Backspace")
+    page.press("#tag-input", "Escape")
+    page.screenshot(path=str(SHOTS / "admin-tags.png"), full_page=True)
     page.set_input_files("input[name=photos]", str(dated_jpg))
     page.wait_for_selector("#previews img")
     check(page.input_value("input[name=recorded_on]") == "2026-11-20", "写真の撮った日が録音日に入る")
@@ -425,6 +464,9 @@ with sync_playwright() as p:
     page.get_by_role("button", name="アップロード").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('登録しました（音声待ち）')",
                            timeout=60000)
+    saved_tags = page.evaluate(
+        "fetch('api/recordings').then((r) => r.json()).then((l) => l.find((r) => r.title === '写真が先').tags)")
+    check(saved_tags == ["dawn", "dawn chorus"], f"札のタグがそのまま保存される（{saved_tags}）")
     page.click(".tabs a[data-view=pending]")
     item_a = page.locator("#pending-list .item", has_text="写真が先")
     check("音声待ち" in item_a.locator(".status").inner_text() and page.inner_text("#count-pending") == "1",
