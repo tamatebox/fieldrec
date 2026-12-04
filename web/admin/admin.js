@@ -3,13 +3,17 @@
 // 音声と写真はどちらが先でもよい（片方だけで登録し、もう片方は「編集」で足す）。
 // 写真はここ（ブラウザ）で縮小して JPEG にする。サーバーは画像を処理しない。
 // 写真の位置（EXIF の GPS）と撮った日もここで読み、録音の位置と録音日に使う。
+// 画面は「新しく足す」（#/new）「未公開」（#/pending）「公開中」（#/published）「編集」（#/edit/<ID>）。
+// 公開ページの「編集」は /admin/?edit=<ID> で来る（Access のログインを通っても消えないように、# ではなくクエリ）。
 
 const CHUNK = 32 * 1024 * 1024; // Cloudflare の上限（100MB）より小さく
 const LARGE = 1600;
 const SMALL = 480;
 const PHOTOS_MAX = 10;
+const TAIL_S = 5; // 「切った後の終わりを聴く」で、切る所の何秒前から聴くか
 const STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const STATUS = { processing: '処理中', ready: '公開中', failed: '失敗' };
+const ID = /^\d{8}-[0-9a-f]{6}$/; // records::is_id と同じ形
 
 // 待ちの録音に足りないもの（「音声待ち」「位置待ち」「音声と位置待ち」）
 function waitingFor(r) {
@@ -46,8 +50,15 @@ let map = null;
 let marker = null;
 let busy = false;
 let refreshTimer = null;
-let preparing = 0; // 縮小している写真の数（終わるまで送らない）
+let preparing = 0; // 読んで縮小している写真の数。10 枚の枠に数え、終わるまで送らない
+let formGen = 0; // フォームを空にするたびに増やす（読み終えた写真が、空にした後のフォームに入らないように）
 let dateFrom = null; // 録音日を入れた元（'audio'・'photo'・'hand'）。新しく足すときだけ、ファイルから入れる
+let items = []; // 録音の一覧（サーバーが返した形）
+let itemsJson = ''; // 描いた一覧（変わっていなければ描き直さない。再生中のプレーヤーを止めない）
+let lastList = 'published'; // 編集から戻る一覧
+let shownHash = ''; // 出している画面の #
+let planBaseline = null; // マスタリングの欄を描いたときの値（直しかけかどうかを比べる）
+let stopAt = null; // 原本をここ（秒）で止める（「切った後の終わりを聴く」）
 
 function message(text, isError = false) {
   const m = $('#message');
@@ -467,29 +478,30 @@ function renderPreviews() {
 inputs.photos.addEventListener('change', async () => {
   const files = [...inputs.photos.files];
   inputs.photos.value = '';
+  const gen = formGen;
+  // 読み始める前に枠を取る。続けて選ぶと前の分の縮小がまだ進んでいるので、それも数える
+  const room = Math.max(0, PHOTOS_MAX - savedPhotos().length - photos.length - preparing);
+  const take = files.slice(0, room);
+  if (take.length < files.length) message(`写真は合わせて ${PHOTOS_MAX} 枚までです`, true);
+  preparing += take.length;
   let added = false;
-  preparing += 1;
-  try {
-    for (const f of files) {
-      // 1 枚ごとに数える（続けて選んだ分の縮小が、並んで進んでいることがある）
-      if (savedPhotos().length + photos.length >= PHOTOS_MAX) {
-        message(`写真は合わせて ${PHOTOS_MAX} 枚までです`, true);
-        break;
-      }
-      try {
-        const { gps, date } = await readExif(f);
-        photos.push({ ...(await preparePhoto(f)), gps });
-        prefillDate(date, 'photo');
-        added = true;
-        renderPreviews();
-      } catch (e) {
-        message(e.message, true);
-      }
+  for (const f of take) {
+    try {
+      const { gps, date } = await readExif(f);
+      const ready = await preparePhoto(f);
+      // 読んでいる間にフォームを空にした（やめた・消した）なら、捨てる
+      if (gen !== formGen) { URL.revokeObjectURL(ready.url); continue; }
+      photos.push({ ...ready, gps });
+      prefillDate(date, 'photo');
+      added = true;
+      renderPreviews();
+    } catch (e) {
+      if (gen === formGen) message(e.message, true);
+    } finally {
+      if (gen === formGen) preparing -= 1;
     }
-  } finally {
-    preparing -= 1;
   }
-  if (added) usePhotoGps({ added });
+  if (added && gen === formGen) usePhotoGps({ added });
 });
 
 // ---- アップロード（分割して送り、切れたら続きから） ----
@@ -609,6 +621,8 @@ function setBusy(on) {
 
 function resetForm() {
   editing = null;
+  formGen += 1;
+  preparing = 0; // 読んでいる途中の写真は、読み終えても捨てる（formGen で見分ける）
   form.reset();
   sources = [];
   details = {};
@@ -621,6 +635,7 @@ function resetForm() {
   $('#files-hint').hidden = false;
   $('#waiting').hidden = true;
   $('#cancel').hidden = true;
+  $('#back').hidden = true;
   $('#form-title').textContent = '録音を足す';
   $('#submit').textContent = 'アップロード';
   renderMastering(null);
@@ -641,13 +656,14 @@ function startEdit(r) {
   inputs.note.value = r.note;
   setPoint(r.lat, r.lon, { fly: true });
   $('#cancel').hidden = false;
+  $('#back').hidden = false;
   $('#form-title').textContent = `編集：${r.title}`;
   $('#submit').textContent = '情報を保存';
   renderMastering(r);
   showEditState(r);
   renderSources();
   renderFields();
-  form.scrollIntoView({ behavior: 'smooth' });
+  window.scrollTo(0, 0);
 }
 
 // 編集している録音の状態（待ちの表示、音声の欄、登録した写真、マスタリングの記録）を描き直す。
@@ -663,7 +679,8 @@ function showEditState(r) {
   renderPreviews();
 }
 
-$('#cancel').addEventListener('click', () => { resetForm(); message(''); });
+// やめる：入れかけの値を捨てて、来た一覧へ戻る
+$('#cancel').addEventListener('click', () => { resetForm(); message(''); go(`#/${lastList}`); });
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -673,8 +690,9 @@ form.addEventListener('submit', async (e) => {
     const meta = collectMeta();
     const audio = inputs.audio.files[0];
     const sending = photos.slice(); // 送る写真（送り始めたときの並び）
-    if (editing) {
-      // 情報の保存はマスタリングの欄を送らず、フォームを閉じる。直しかけの値があれば確かめる
+    const id = editing;
+    if (id) {
+      // 情報の保存はマスタリングの欄を送らず、一覧へ戻る。直しかけの値があれば確かめる
       if (planEdited() && !confirm('マスタリングの欄の変更は、まだ保存していません（「マスタリングを保存してやり直す」で保存します）。\n情報だけ保存しますか？')) return;
       const was = editingRec;
       setBusy(true);
@@ -682,19 +700,20 @@ form.addEventListener('submit', async (e) => {
       // 登録できた写真と音声は欄から外し、登録済みとして出すので、もう一度押したときに同じものを足さない
       const ids = await uploadAll([...photoBlobs(sending), ...(audio ? [audio] : [])]);
       message('登録しています…');
-      let view = await sendJson('PATCH', `recordings/${editing}`, meta);
+      let view = await sendJson('PATCH', `recordings/${id}`, meta);
       showEditState(view);
       if (sending.length) {
-        view = await sendJson('POST', `recordings/${editing}/photos`, { photos: photoRefs(sending, ids) });
+        view = await sendJson('POST', `recordings/${id}/photos`, { photos: photoRefs(sending, ids) });
         forgetPhotos(sending);
         showEditState(view);
       }
       if (audio) {
-        view = await sendJson('POST', `recordings/${editing}/audio`, { upload: ids[ids.length - 1], name: audio.name });
+        view = await sendJson('POST', `recordings/${id}/audio`, { upload: ids[ids.length - 1], name: audio.name });
         inputs.audio.value = '';
         showEditState(view);
       }
       resetForm();
+      go(`#/${lastList}`);
       if (view.status === 'waiting') message(`保存しました（${waitingFor(view)}）`);
       else if (was?.status === 'waiting') message('保存しました。音声と位置がそろったので、マスタリングして公開します');
       else message('保存しました');
@@ -736,8 +755,8 @@ function masteringInfo(m, open = false) {
   if (!m || !m.output) return null; // 前の形の記録（ゲインだけ）
   if (m.source === 'master') {
     return el('details', { class: 'mastering', open },
-      el('summary', {}, 'マスタリングの記録（自分のマスター）', m.warnings?.length ? '（警告あり）' : ''),
-      el('p', {}, `自分のマスター（${m.master}）を、音に手を入れずに MP3 にした`,
+      el('summary', {}, 'マスタリングの記録（仕上げ版）', m.warnings?.length ? '（警告あり）' : ''),
+      el('p', {}, `仕上げ版（${m.master}）を、音に手を入れずに MP3 にした`,
         m.copied ? '（MP3 の音声をそのまま写した）' : '',
         `。出力 ${num(m.output.i, 'LUFS')}・ピーク ${num(m.output.tp, 'dBTP', 2)}`),
       (m.warnings || []).map((w) => el('p', { class: 'warn' }, w)));
@@ -798,52 +817,73 @@ function syncSource() {
   const master = inputs.source.value === 'master';
   for (const k of OVERRIDES) inputs[k].disabled = master;
   for (const radio of form.querySelectorAll('input[name=profile]')) radio.disabled = master;
-  $('#use-suggestion').disabled = master;
+  // 仕上げ版を使うときは切らないので、切る欄のボタンも使わない
+  for (const id of ['#use-suggestion', '#set-start', '#set-end', '#play-start', '#play-end']) $(id).disabled = master;
 }
 
-// 記録と、記録で決まるボタンだけを描く（入れかけの値には触らない）
+// 切る候補に、切る長さがあるか（短い録音では、山があっても切る長さが出ない）
+const hasCut = (s) => Boolean(s && (s.trim_start != null || s.trim_end != null));
+
+// 記録と、記録で決まるボタンと試聴だけを描く（入れかけの値には触らない）
 function renderRecord(r) {
   editingRec = r;
+  renderListen(r);
   if (!r) return;
   $('#mastering-record').replaceChildren(
     masteringInfo(r.mastering, true) || el('p', { class: 'hint' }, 'まだマスタリングの記録がありません'));
   form.querySelector('input[name=source][value=master]').disabled = !r.masters.length;
   for (const mark of form.querySelectorAll('#profiles .recommended')) mark.hidden = mark.dataset.key !== r.recommended;
   syncDefaults(); // 「おすすめに従う」のときは、おすすめが変わると既定の値も変わる
-  const s = r.mastering?.suggestion;
-  // 短い録音では、山があっても切る長さが出ない
-  $('#use-suggestion').hidden = !(s && (s.trim_start != null || s.trim_end != null));
+  $('#use-suggestion').hidden = !hasCut(r.suggestion);
 }
 
 function renderMastering(r) {
   // 音声と位置がそろうまでは、マスタリングの欄を出さない（サーバーも受けない）
   $('#mastering').hidden = !r || r.status === 'waiting';
   renderRecord(r);
+  $('#suggested-hint').hidden = true;
+  $('#suggested-note').textContent = '';
+  planBaseline = null;
   if (!r) return;
   const p = r.plan || {};
   for (const radio of form.querySelectorAll('input[name=source]')) {
     radio.checked = radio.value === (p.use_master ? 'master' : 'auto');
   }
   for (const k of OVERRIDES) inputs[k].value = p[k] ?? '';
+  // 切る長さを保存していなければ、原本を測って出した候補を入れておく。保存するまでは使わない
+  // （自動では切らない。操作音らしい山でも、残したい音のことがある）
+  const s = r.suggestion;
+  if (!p.use_master && hasCut(s)) {
+    let filled = false;
+    for (const k of ['trim_start', 'trim_end']) {
+      if (p[k] == null && s[k] != null) { inputs[k].value = s[k]; filled = true; }
+    }
+    $('#suggested-hint').hidden = !filled;
+    $('#suggested-note').textContent = s.note;
+  }
   // 型を選んでいなければ「おすすめに従う」（おすすめの型で作る）
   chooseProfile(p.profile ?? '');
   inputs.trim_start.placeholder = '既定 0';
   inputs.trim_end.placeholder = '既定 0';
   syncDefaults();
   syncSource();
+  planBaseline = planSnapshot();
 }
 
-// マスタリングの欄が、読んだときの値から変わっているか（数でないものが入っていたら、変わったとみなす）
-function planEdited() {
-  if (!editingRec) return false;
-  const saved = editingRec.plan || {};
-  let now;
+// マスタリングの欄の今の値（数でないものが入っていたら null）
+function planSnapshot() {
   try {
-    now = readOverrides();
+    return JSON.stringify(readOverrides());
   } catch {
-    return true;
+    return null;
   }
-  return ['use_master', 'profile', ...OVERRIDES].some((k) => (now[k] ?? null) !== (saved[k] ?? null));
+}
+
+// マスタリングの欄が、描いたときの値（入れた候補を含む）から変わっているか
+function planEdited() {
+  if (!editingRec || editingRec.status === 'waiting') return false;
+  const now = planSnapshot();
+  return now === null || now !== planBaseline;
 }
 
 function readOverrides() {
@@ -869,7 +909,7 @@ $('#mastering').addEventListener('keydown', (e) => {
 });
 
 $('#use-suggestion').addEventListener('click', () => {
-  const s = editingRec?.mastering?.suggestion;
+  const s = editingRec?.suggestion;
   if (!s) return;
   if (s.trim_start != null) inputs.trim_start.value = s.trim_start;
   if (s.trim_end != null) inputs.trim_end.value = s.trim_end;
@@ -879,12 +919,19 @@ $('#plan-reset').addEventListener('click', () => {
   for (const k of OVERRIDES) inputs[k].value = '';
   chooseProfile('');
   syncDefaults();
+  $('#suggested-hint').hidden = true;
 });
 
 $('#plan-save').addEventListener('click', async () => {
   if (busy || !editingRec) return;
   try {
     const plan = readOverrides();
+    // 切る候補があるのに欄を空で保存するのは、聴いて「切らない」と決めたこと。0 を残し、
+    // 次に開いたときや保存の直後に候補を入れ直さない（入れ直すと、後でほかの値だけ直して保存したときに切ってしまう）
+    const s = editingRec.suggestion;
+    if (!plan.use_master && s) {
+      for (const k of ['trim_start', 'trim_end']) if (plan[k] == null && s[k] != null) plan[k] = 0;
+    }
     setBusy(true);
     // 読んだときの rev を送る。その後にほかの画面か処理が変えていたら、サーバーが断る
     renderMastering(await sendJson('PUT', `recordings/${editingRec.id}/plan`, { rev: editingRec.rev, plan }));
@@ -900,20 +947,109 @@ $('#plan-save').addEventListener('click', async () => {
 $('#master-upload').addEventListener('click', async () => {
   if (busy || !editingRec) return;
   const file = inputs.master.files[0];
-  if (!file) { message('自分のマスターのファイルを選んでください', true); return; }
+  if (!file) { message('仕上げ版のファイルを選んでください', true); return; }
   try {
     setBusy(true);
     const upload = await uploadBlob(file, (n) => showProgress(n / file.size));
     message('登録しています…');
     renderMastering(await sendJson('POST', `recordings/${editingRec.id}/masters`, { upload, name: file.name }));
     inputs.master.value = '';
-    message('自分のマスターで公開し直します。公開中なら、終わるまでは前の MP3 で公開を続けます');
+    message('仕上げ版で公開し直します。公開中なら、終わるまでは前の MP3 で公開を続けます');
     await refresh();
   } catch (e) {
     message(e.message, true);
   } finally {
     setBusy(false);
   }
+});
+
+// ---- 聴く（原本と公開中の MP3）。切る長さを、原本を聴きながら決める ----
+
+const origAudio = $('#orig-audio');
+const mp3Audio = $('#mp3-audio');
+const round2 = (x) => Math.round(x * 100) / 100;
+
+// 同じ音源なら入れ直さない（聴いている途中で止めない）。MP3 は作り直すと URL の ?v= が変わる
+function setSrc(audio, src) {
+  if ((audio.getAttribute('src') || null) === (src || null)) return;
+  if (src) {
+    audio.src = src;
+  } else {
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  }
+}
+
+function renderListen(r) {
+  setSrc(origAudio, r?.original);
+  setSrc(mp3Audio, r?.preview_audio);
+  $('#listen').hidden = !r?.original;
+  $('#mp3-field').hidden = !r?.preview_audio;
+}
+
+// 原本の長さ。録音の duration は切った後の MP3 の長さなので使わない
+const origDuration = () => (Number.isFinite(origAudio.duration) ? origAudio.duration : null);
+
+// 切る欄の秒数（空なら 0）。数でないか負なら知らせて null
+function trimValue(k) {
+  const t = inputs[k].value.trim();
+  const v = t === '' ? 0 : Number(t);
+  if (Number.isFinite(v) && v >= 0) return v;
+  message('切る長さは 0 以上の数で入れてください', true);
+  return null;
+}
+
+function play(at, until = null) {
+  stopAt = until;
+  origAudio.currentTime = Math.max(0, at);
+  origAudio.play()
+    .then(() => requestAnimationFrame(watchStop))
+    .catch((e) => message(`原本を再生できません：${e.message}`, true));
+}
+
+$('#set-start').addEventListener('click', () => {
+  inputs.trim_start.value = round2(origAudio.currentTime);
+});
+
+$('#set-end').addEventListener('click', () => {
+  const d = origDuration();
+  if (!d) { message('原本の長さがまだ分かりません。少し待つか、一度再生してください', true); return; }
+  inputs.trim_end.value = round2(Math.max(0, d - origAudio.currentTime));
+});
+
+// 切った後の頭から聴く
+$('#play-start').addEventListener('click', () => {
+  const v = trimValue('trim_start');
+  if (v != null) play(v);
+});
+
+// 切った後の終わりの手前から聴き、切る所で止める
+$('#play-end').addEventListener('click', () => {
+  const d = origDuration();
+  if (!d) { message('原本の長さがまだ分かりません。少し待つか、一度再生してください', true); return; }
+  const v = trimValue('trim_end');
+  if (v != null) play(d - v - TAIL_S, d - v);
+});
+
+// 止める所を過ぎていたら止める
+function reachedStop() {
+  if (stopAt == null || origAudio.currentTime < stopAt) return false;
+  origAudio.pause();
+  return true;
+}
+
+// timeupdate は 4 回/秒ほどしか来ないので、止める所は描画のたびに見る。
+// タブが隠れると描画が止まるので、timeupdate でも見る（行き過ぎても 0.25 秒ほど）
+function watchStop() {
+  if (stopAt == null || origAudio.paused || reachedStop()) return;
+  requestAnimationFrame(watchStop);
+}
+origAudio.addEventListener('playing', () => requestAnimationFrame(watchStop));
+origAudio.addEventListener('timeupdate', reachedStop);
+origAudio.addEventListener('pause', () => { stopAt = null; });
+origAudio.addEventListener('error', () => {
+  if (origAudio.getAttribute('src')) message('このブラウザでは原本を再生できません。公開中の MP3 で確かめてください', true);
 });
 
 // ---- 一覧 ----
@@ -926,24 +1062,27 @@ function downloads(r) {
     r.original ? el('a', { href: r.original, download: fileName(`${r.id}_${r.audio_name || r.original.split('/').pop()}`) }, '原本') : null,
     r.published ? el('a', { href: r.preview_audio, download: fileName(`${r.id}_${r.title}.mp3`) }, '公開中の MP3') : null,
     ...r.masters.map((m, i) => el('a', { href: m.url, download: fileName(`${r.id}_${m.name || m.file}`) },
-      r.masters.length > 1 ? `自分のマスター ${i + 1}` : '自分のマスター')),
+      r.masters.length > 1 ? `仕上げ版 ${i + 1}` : '仕上げ版')),
   ].filter(Boolean);
   return links.length ? el('div', { class: 'downloads' }, 'ダウンロード：', links) : null;
 }
 
+const sourceLabels = (r) => r.sources.map((k) => defs.sources[k]?.label || k);
+
 function item(r) {
   const main = defs.sources[r.sources[0]] || { color: '#888' };
-  const labels = r.sources.map((k) => defs.sources[k]?.label || k).join('・');
   const thumb = r.photos[0]?.thumb;
-  const own = r.mastering?.source === 'master' ? '（自分のマスター）' : '';
+  const own = r.mastering?.source === 'master' ? '（仕上げ版）' : '';
   const gain = r.published && r.gain_db != null ? `（${signed(r.gain_db)}）` : own;
   // 一度公開したものは、やり直し中も、やり直しに失敗した後も、前の MP3 で公開を続ける
   const still = r.published && r.status !== 'ready' ? '・前の MP3 で公開中' : '';
-  return el('li', { class: 'item' },
-    thumb ? el('img', { src: thumb, alt: '', loading: 'lazy' }) : el('div', { class: 'noimg', style: `--c:${main.color}` }),
+  return el('li', { class: 'item', 'data-id': r.id },
+    thumb
+      ? el('img', { src: thumb, alt: '', loading: 'lazy' })
+      : el('div', { class: 'noimg', style: `--c:${main.color}` }, '写真なし'),
     el('div', { class: 'body' },
       el('div', { class: 'title' }, r.title),
-      el('div', { class: 'meta' }, [labels, r.recorded_on, r.place, r.photos.length ? '' : '写真なし'].filter(Boolean).join(' · ')),
+      el('div', { class: 'meta' }, [sourceLabels(r).join('・'), r.recorded_on, r.place].filter(Boolean).join(' · ')),
       el('div', { class: `status ${r.status}` },
         r.status === 'waiting' ? waitingFor(r) : STATUS[r.status] || r.status, still, gain, r.error ? `：${r.error}` : ''),
       r.preview_audio ? el('audio', { controls: true, preload: 'metadata', src: r.preview_audio }) : null,
@@ -951,22 +1090,80 @@ function item(r) {
       downloads(r),
     ),
     el('div', { class: 'buttons' },
-      el('button', { type: 'button', onclick: () => startEdit(r) }, '編集'),
+      el('a', { class: 'button', href: `#/edit/${r.id}` }, '編集'),
       r.status === 'failed' ? el('button', { type: 'button', onclick: () => retry(r.id) }, 'やり直す') : null,
       el('button', { type: 'button', class: 'danger', onclick: () => remove(r) }, '消す'),
     ),
   );
 }
 
+// 探す文字の揺れをならす：全角半角（NFKC）、大文字小文字、カタカナとひらがな
+const fold = (s) => String(s ?? '').normalize('NFKC').toLowerCase()
+  .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
+
+// 探す相手：タイトル・場所・メモ・タグ・項目の値・分類の名前・ファイル名・ID・録音日
+const haystack = (r) => fold([
+  r.title, r.place, r.note, r.tags.join(' '), Object.values(r.details || {}).flat().join(' '),
+  sourceLabels(r).join(' '), r.audio_name, r.id, r.recorded_on,
+].join('\n'));
+
+const filterSources = new Set(); // 絞り込む分類（どれかが付いていれば出す。空ならすべて）
+
+function buildSourceFilter() {
+  $('#source-filter').replaceChildren(...defs.order.map((key) => {
+    const s = defs.sources[key];
+    return el('button', {
+      type: 'button', class: 'chip', 'aria-pressed': 'false', 'data-key': key,
+      onclick: (e) => {
+        const on = !filterSources.has(key);
+        if (on) filterSources.add(key); else filterSources.delete(key);
+        e.currentTarget.classList.toggle('on', on);
+        e.currentTarget.setAttribute('aria-pressed', String(on));
+        renderPublished();
+      },
+    }, el('span', { class: 'dot', style: `--c:${s.color}` }), s.label);
+  }));
+}
+
+const listOrEmpty = (list, empty) => (list.length ? list.map(item) : [el('li', { class: 'empty' }, empty)]);
+
+function renderPublished() {
+  const all = items.filter((r) => r.published);
+  const terms = fold($('#search').value).split(/\s+/).filter(Boolean);
+  const noPhoto = $('#no-photo').checked;
+  const shown = all.filter((r) => (!filterSources.size || r.sources.some((k) => filterSources.has(k)))
+    && (!noPhoto || !r.photos.length)
+    && (!terms.length || ((h) => terms.every((t) => h.includes(t)))(haystack(r))));
+  $('#published-count').textContent = shown.length === all.length ? `${all.length} 件` : `${shown.length} 件（全 ${all.length} 件）`;
+  $('#published-list').replaceChildren(...listOrEmpty(shown, all.length ? '当てはまる録音はありません' : 'まだありません'));
+}
+
+// 未公開：待ち（音声か位置がまだ無い）と、まだ一度も公開できていないもの（処理中・失敗）
+function renderLists() {
+  const pending = items.filter((r) => !r.published);
+  $('#pending-list').replaceChildren(...listOrEmpty(pending, '未公開の録音はありません'));
+  $('#count-pending').textContent = String(pending.length);
+  $('#count-published').textContent = String(items.length - pending.length);
+  renderPublished();
+}
+
+$('#search').addEventListener('input', renderPublished);
+$('#no-photo').addEventListener('change', renderPublished);
+
 async function refresh() {
   clearTimeout(refreshTimer);
-  const items = await api('recordings');
-  $('#list').replaceChildren(...(items.length ? items.map(item) : [el('li', { class: 'empty' }, 'まだありません')]));
+  const next = await api('recordings');
+  items = next;
+  const json = JSON.stringify(next);
+  if (json !== itemsJson) {
+    itemsJson = json;
+    renderLists();
+  }
   // 直している録音の処理が終わったら、記録と切る候補を新しくする。rev が変わっていたら（ほかで直された）
   // そのままにして、保存のときにサーバーに断らせる
-  const cur = editingRec && items.find((r) => r.id === editingRec.id && r.rev === editingRec.rev);
+  const cur = editingRec && next.find((r) => r.id === editingRec.id && r.rev === editingRec.rev);
   if (cur && JSON.stringify(cur) !== JSON.stringify(editingRec)) renderRecord(cur);
-  if (items.some((r) => r.status === 'processing')) {
+  if (next.some((r) => r.status === 'processing')) {
     refreshTimer = setTimeout(() => refresh().catch((e) => message(e.message, true)), 4000);
   }
 }
@@ -981,6 +1178,7 @@ async function retry(id) {
 }
 
 async function remove(r) {
+  if (busy) { message('送っている間は消せません', true); return; }
   if (!confirm(`「${r.title}」を消しますか？\n公開から外れます。原本はサーバーの _deleted に残ります。`)) return;
   try {
     await api(`recordings/${r.id}`, { method: 'DELETE' });
@@ -989,6 +1187,70 @@ async function remove(r) {
   } catch (e) {
     message(e.message, true);
   }
+}
+
+// ---- 画面の切り替え（# で選ぶ） ----
+
+function parseHash() {
+  const m = location.hash.match(/^#\/(?:(new|pending|published)|edit\/(.+))$/);
+  if (m?.[1]) return { name: m[1] };
+  if (m?.[2] && ID.test(m[2])) return { name: 'edit', id: m[2] };
+  return { name: 'new' };
+}
+
+// 画面を移る（# を書き換えても hashchange は来ないので、ここで描く）
+function go(hash) {
+  if (location.hash !== hash) history.pushState(null, '', hash);
+  route();
+}
+
+function showView(name) {
+  const formView = name === 'new' || name === 'edit';
+  $('#view-form').hidden = !formView;
+  $('#view-pending').hidden = name !== 'pending';
+  $('#view-published').hidden = name !== 'published';
+  for (const a of document.querySelectorAll('.tabs a')) {
+    const on = a.dataset.view === name;
+    a.classList.toggle('on', on);
+    if (on) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
+  // 隠れている間に作った地図は大きさが 0 なので、出したときに測り直す
+  if (formView) map?.resize();
+  // 隠れた画面のプレーヤー（編集の原本と MP3、一覧の各行）が鳴り続けないように止める。
+  // 一覧へ移ってもフォームは残し、編集へ移っても一覧は残すので
+  for (const a of document.querySelectorAll('main > section[hidden] audio')) a.pause();
+}
+
+function route() {
+  const want = parseHash();
+  // フォームは 1 つなので、送っている間と写真を読んでいる間は、ほかの録音の編集や新しく足す画面へ移らない
+  const target = want.name === 'edit' ? want.id : want.name === 'new' ? null : undefined;
+  if (target !== undefined && target !== editing && (busy || preparing)) {
+    message('送り終わる（写真を読み終わる）までは、ほかの録音を開けません', true);
+    history.replaceState(null, '', shownHash || '#/new');
+    return;
+  }
+  if (want.name === 'edit') {
+    const r = items.find((x) => x.id === want.id);
+    if (!r) {
+      message('その録音は見つかりません（消したか、ID が違います）', true);
+      history.replaceState(null, '', `#/${lastList}`);
+      route();
+      return;
+    }
+    showView('edit');
+    // 同じ録音を開き直したとき（一覧を見て戻った）は、入れかけの値を残す
+    if (editing !== r.id) startEdit(r);
+  } else if (want.name === 'new') {
+    if (editing) resetForm();
+    showView('new');
+  } else {
+    lastList = want.name;
+    $('#back').href = `#/${lastList}`;
+    showView(want.name);
+  }
+  shownHash = location.hash || '#/new';
 }
 
 // ---- 起動 ----
@@ -1000,12 +1262,25 @@ async function remove(r) {
     message(e.message, true);
     return;
   }
+  // 管理画面を開けた（Access のログインを通った）ブラウザに印を残す。公開ページは印があれば「編集」を出す
+  try { localStorage.setItem('fieldrec-admin', '1'); } catch { /* 保存できないブラウザでは出さない */ }
   buildProfiles();
+  buildSourceFilter();
   try {
     initMap();
   } catch {
     message('地図を読み込めません。位置を「緯度, 経度」の形で入れてください', true);
   }
   resetForm();
-  refresh().catch((e) => message(e.message, true));
+  // 公開ページの「編集」から来たとき（/admin/?edit=<ID>）は、その録音の編集を開く
+  const want = new URLSearchParams(location.search).get('edit');
+  if (want && ID.test(want)) history.replaceState(null, '', `${location.pathname}#/edit/${want}`);
+  try {
+    await refresh();
+  } catch (e) {
+    message(e.message, true);
+  }
+  // 画面を描けるのは定義と一覧を読んだ後なので、# の変化はここから受ける
+  window.addEventListener('hashchange', () => { message(''); route(); });
+  route();
 })();

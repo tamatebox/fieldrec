@@ -504,6 +504,7 @@ fn keeps_the_true_peak_of_a_low_rate_recording() {
     // 主な音がラジオなら受信音の型で作り、操作音を探さない
     assert_eq!(rec["mastering"]["plan"]["profile"], "radio", "{rec}");
     assert_eq!(rec["mastering"]["suggestion"], Value::Null, "{rec}");
+    assert_eq!(rec["suggestion"], Value::Null, "{rec}");
 }
 
 /// 頭と終わりの 20Hz 以下の大きな山（レコーダーを持つ・止めるときの接触）は、切る候補として出す。
@@ -539,16 +540,30 @@ fn edge_rumble_becomes_a_trim_candidate() {
     let id = create(&c, "7f8fad5b-d9cb-469f-a165-70867728950e", &wav, "geophony");
     let rec = c.wait_status(&id, "ready");
     let sug = &rec["mastering"]["suggestion"];
+    // 画面にも同じ候補を渡す（「編集」の切る長さの欄に入れておく）
+    assert_eq!(&rec["suggestion"], sug, "{rec}");
     let start = sug["trim_start"].as_f64().unwrap();
     let end = sug["trim_end"].as_f64().unwrap();
     assert!((0.6..=1.0).contains(&start) && (1.3..=1.8).contains(&end), "{sug}");
     assert_eq!(sug["likely"], true, "{sug}");
-    // 候補は出すだけで、切らない
+    // 候補では切らない（画面が編集の欄に入れ、保存したときだけ使う）
     assert_eq!(rec["mastering"]["plan"]["trim_start"], 0.0);
     assert!((rec["duration"].as_f64().unwrap() - 40.0).abs() < 0.1, "{rec}");
+    // 同じ原本でも、主な音をラジオにすると受信音の型で作り直し、操作音を探さない（画面にも候補を渡さない）
+    let (status, view) =
+        c.json("PATCH", &format!("/admin/api/recordings/{id}"), Some(json!({"sources": ["radio"]})));
+    assert_eq!(status, 200, "{view}");
+    let rec = c.wait_status(&id, "ready");
+    assert_eq!(
+        (&rec["recommended"], &rec["mastering"]["plan"]["profile"]),
+        (&json!("radio"), &json!("radio")),
+        "{rec}"
+    );
+    assert_eq!(rec["mastering"]["suggestion"], Value::Null, "{rec}");
+    assert_eq!(rec["suggestion"], Value::Null, "{rec}");
 }
 
-/// マスタリングの上書き（rev が古ければ断る）、自分のマスター、原本のダウンロード。
+/// マスタリングの上書き（rev が古ければ断る）、仕上げ版、原本のダウンロード。
 #[test]
 fn plan_own_master_and_downloads() {
     if !have("ffmpeg") || !have("ffprobe") {
@@ -593,7 +608,7 @@ fn plan_own_master_and_downloads() {
     assert_eq!((&rec["mastering"]["plan"]["profile"], &rec["recommended"]), (&json!("even"), &json!("keep")));
     let loud = mastering::measure(&mp3, &[]).unwrap();
     assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
-    // 古い rev の画面からは保存できない。範囲外や、長すぎる切り方、まだ無いマスターも断る
+    // 古い rev の画面からは保存できない。範囲外や、長すぎる切り方、まだ無い仕上げ版も断る
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": {}}))).0, 409);
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"target_lufs": -5}}))).0, 400);
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"profile": "music"}}))).0, 400);
@@ -604,7 +619,7 @@ fn plan_own_master_and_downloads() {
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"use_master": true}}))).0, 400);
     assert_eq!(c.json("GET", "/admin/api/recordings", None).1[0]["rev"], 1);
 
-    // 自分のマスター（ジャケットの絵が入った MP3）。音声をそのまま写し、絵は入れない
+    // 仕上げ版（ジャケットの絵が入った MP3）。音声をそのまま写し、絵は入れない
     let jpg = tmp.path().join("cover.jpg");
     ffmpeg(&["-f", "lavfi", "-i", "color=c=blue:s=64x64", "-frames:v", "1", jpg.to_str().unwrap()]);
     let mine = tmp.path().join("mine.mp3");
@@ -646,7 +661,7 @@ fn plan_own_master_and_downloads() {
     assert_eq!(stream_count(&mp3), 1);
     assert_eq!(audio_md5(&mp3), audio_md5(&mine));
 
-    // もう 1 つ上げると master-2 になり、前のマスターも原本もそのまま残る
+    // もう 1 つ上げると master-2 になり、前の仕上げ版も原本もそのまま残る
     c.upload("af8fad5b-d9cb-469f-a165-70867728950e", &wav);
     let (status, _) = c.json(
         "POST",

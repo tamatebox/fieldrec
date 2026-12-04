@@ -18,6 +18,10 @@ trap cleanup EXIT
 mkdir -p "$WORK/in"
 ffmpeg -hide_banner -loglevel error -f lavfi -i "anoisesrc=d=20:c=pink:a=0.05:r=48000" -ac 2 -c:a pcm_s24le "$WORK/in/ZOOM0042.WAV"
 ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=s=3000x2000" -frames:v 1 "$WORK/in/IMG_1234.jpg"
+# 頭と終わりに 5Hz の大きな揺れ（操作音の代わり）がある録音。編集を開くと、切る候補が欄に入る
+ffmpeg -hide_banner -loglevel error -f lavfi -i "anoisesrc=d=40:c=pink:a=0.03:r=48000" \
+  -f lavfi -i "aevalsrc=0.5*sin(2*PI*5*t)*(between(t\,0.1\,0.4)+between(t\,38.5\,38.8)):s=48000:d=40" \
+  -filter_complex "amix=inputs=2:normalize=0" -ac 2 -c:a pcm_s24le "$WORK/in/RUMBLE.WAV"
 
 FIELDREC_DATA_DIR="$WORK/data" FIELDREC_DEV_NO_AUTH=1 FIELDREC_SERVE_PUBLIC=1 \
   FIELDREC_LISTEN="127.0.0.1:$PORT" "$TARGET/release/fieldrec" >"$WORK/server.log" 2>&1 &

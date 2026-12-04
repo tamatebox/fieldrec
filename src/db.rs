@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     analysis      TEXT NOT NULL DEFAULT '{}',
     -- 管理画面での上書き（plan.rs の Overrides）
     plan          TEXT NOT NULL DEFAULT '{}',
-    -- 上げた自分のマスター（MasterFile の並び、古い順）
+    -- 上げた仕上げ版（MasterFile の並び、古い順）
     masters       TEXT NOT NULL DEFAULT '[]',
     -- やり直しの世代
     rev           INTEGER NOT NULL DEFAULT 0,
@@ -102,7 +102,7 @@ impl Recording {
     }
 }
 
-/// 自分で仕上げて上げたマスター。原本のフォルダに master-<n>.<拡張子> で置き、消さない。
+/// 仕上げ版（自分で仕上げて上げたファイル）。原本のフォルダに master-<n>.<拡張子> で置き、消さない。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MasterFile {
     pub file: String,
@@ -351,7 +351,7 @@ pub fn set_plan(conn: &Connection, id: &str, expected_rev: i64, plan: &Overrides
     Ok(n == 1)
 }
 
-/// 自分のマスターを足し、それを使ってやり直す。1 つの文で足すので、2 つ同時に上げても両方残る。
+/// 仕上げ版を足し、それを使ってやり直す。1 つの文で足すので、2 つ同時に上げても両方残る。
 /// 待ちの録音には足さない。
 pub fn add_master(conn: &Connection, id: &str, m: &MasterFile) -> Result<bool> {
     let n = conn.execute(
@@ -509,7 +509,7 @@ pub(crate) mod tests {
         assert!(add_master(&conn, &rec.id, &m(2)).unwrap());
         let now = get(&conn, &rec.id).unwrap().unwrap();
         assert_eq!(now.masters, vec![m(1), m(2)]);
-        // ほかの上書きは残したまま、マスターを使う
+        // ほかの上書きは残したまま、仕上げ版を使う
         assert_eq!(now.plan, Overrides { use_master: true, trim_end: Some(2.0), ..Default::default() });
         assert_eq!(now.rev, 3);
         assert!(!add_master(&conn, "20261215-ffffff", &m(3)).unwrap());
@@ -534,7 +534,7 @@ pub(crate) mod tests {
         (rec.audio_file, rec.lat, rec.lon, rec.status) = (String::new(), None, None, WAITING.into());
         insert(&mut conn, &rec, &[]).unwrap();
         assert!(!start_if_ready(&conn, &rec.id).unwrap());
-        // 待ちの間は、やり直しも上書きも自分のマスターも受けない。型が変わる編集でも処理に回さない
+        // 待ちの間は、やり直しも上書きも仕上げ版も受けない。型が変わる編集でも処理に回さない
         assert!(!requeue(&conn, &rec.id).unwrap());
         assert!(!set_plan(&conn, &rec.id, 0, &Overrides::default()).unwrap());
         let m = MasterFile { file: "master-1.wav".into(), name: String::new(), uploaded_at: 0 };

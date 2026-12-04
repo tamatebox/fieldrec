@@ -34,7 +34,7 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Overrides {
-    /// 原本からではなく、いちばん新しい自分のマスターから MP3 を作る（音には手を入れない）
+    /// 原本からではなく、いちばん新しい仕上げ版から MP3 を作る（音には手を入れない）
     #[serde(skip_serializing_if = "is_false")]
     pub use_master: bool,
     /// マスタリングの型（profiles.rs のキー）。None はおすすめの型（分類を直すと、おすすめに合わせて変わる）
@@ -263,7 +263,7 @@ mod tests {
         // 残りが 1 秒未満になるほどは切れない
         assert!(bad(Overrides { trim_start: Some(30.0), trim_end: Some(29.5), ..Default::default() }));
         assert!(!bad(Overrides { trim_start: Some(30.0), trim_end: Some(29.0), ..Default::default() }));
-        // 1 秒より短い録音も、切らなければ作れる（既定に戻す・自分のマスターに切り替えるも断らない）
+        // 1 秒より短い録音も、切らなければ作れる（既定に戻す・仕上げ版に切り替えるも断らない）
         assert!(decide(keep, 0.5, &Overrides::default()).is_ok());
         assert!(decide(keep, 0.5, &Overrides { use_master: true, ..Default::default() }).is_ok());
         assert!(decide(keep, 0.5, &Overrides { trim_start: Some(0.1), ..Default::default() }).is_err());

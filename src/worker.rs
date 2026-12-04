@@ -1,6 +1,6 @@
 //! アップロード後のマスタリングを 1 件ずつ順に行うスレッド。
 //!
-//! 測る（analysis）→ 決める（plan）→ 作る・確かめる（mastering）。自分のマスターを使うときは、
+//! 測る（analysis）→ 決める（plan）→ 作る・確かめる（mastering）。仕上げ版を使うときは、
 //! MP3 にするだけ（mastering::render_master）。作った MP3 は一時ファイルに書き、
 //! rev が始めたときのままであることを DB の書き込みロックの中で確かめてから、公開の MP3 と置き換える。
 //! 途中でやり直しが積まれたら（rev が変わったら）、次の段に進まずにやめる。
@@ -81,14 +81,14 @@ fn master_original(
     Ok((duration, receipt))
 }
 
-/// いちばん新しい自分のマスターから、音に手を入れずに MP3 を作る。
+/// いちばん新しい仕上げ版から、音に手を入れずに MP3 を作る。
 fn master_own(
     settings: &Settings,
     rec: &Recording,
     tmp: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(f64, Value), String> {
-    let m = rec.masters.last().ok_or("自分のマスターがありません")?;
+    let m = rec.masters.last().ok_or("仕上げ版がありません")?;
     let src = settings.originals_dir.join(&rec.id).join(&m.file);
     let pr = mastering::probe(&src)?;
     let receipt = mastering::render_master(&src, tmp, &m.file, &pr, cancelled)?;

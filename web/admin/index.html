@@ -8,9 +8,20 @@
 <link rel="stylesheet" href="admin.css">
 </head>
 <body>
-<header class="top"><h1>fieldrec <small>管理</small></h1></header>
+<header class="top">
+  <h1>fieldrec <small>管理</small></h1>
+  <nav class="tabs">
+    <a href="#/new" data-view="new">新しく足す</a>
+    <a href="#/pending" data-view="pending">未公開 <span class="count" id="count-pending"></span></a>
+    <a href="#/published" data-view="published">公開中 <span class="count" id="count-published"></span></a>
+  </nav>
+</header>
 <main>
+  <p id="message" role="status"></p>
+
+  <section id="view-form" hidden>
   <form id="form" novalidate>
+    <a id="back" class="back" href="#/published" hidden>← 一覧へ</a>
     <h2 id="form-title">録音を足す</h2>
     <p id="waiting" class="hint waiting" hidden></p>
 
@@ -45,19 +56,34 @@
       <div id="previews" class="previews"></div>
     </div>
 
-    <fieldset id="mastering" class="mastering-edit" hidden>
+    <fieldset id="listen" class="panel" hidden>
+      <legend>聴く</legend>
+      <label>原本 <audio id="orig-audio" controls preload="metadata"></audio></label>
+      <label id="mp3-field">公開中の MP3 <audio id="mp3-audio" controls preload="metadata"></audio></label>
+    </fieldset>
+
+    <fieldset id="mastering" class="panel" hidden>
       <legend>マスタリング</legend>
       <div id="mastering-record"></div>
       <div class="choices">
         <label class="radio"><input type="radio" name="source" value="auto"> 原本から自動で作る</label>
-        <label class="radio"><input type="radio" name="source" value="master"> 自分のマスター（いちばん新しいもの）を、手を入れずに公開する</label>
+        <label class="radio"><input type="radio" name="source" value="master"> 仕上げ版（いちばん新しいもの）を、手を入れずに公開する</label>
       </div>
       <fieldset id="profiles" class="choices">
         <legend>マスタリングの型</legend>
       </fieldset>
-      <div class="row">
+      <div class="trim">
         <label>頭を切る（秒） <input name="trim_start" inputmode="decimal" autocomplete="off"></label>
+        <button type="button" id="set-start">原本の今の位置を入れる</button>
+        <button type="button" id="play-start">切った後の頭を聴く</button>
+      </div>
+      <div class="trim">
         <label>終わりを切る（秒） <input name="trim_end" inputmode="decimal" autocomplete="off"></label>
+        <button type="button" id="set-end">原本の今の位置を入れる</button>
+        <button type="button" id="play-end">切った後の終わりを聴く</button>
+      </div>
+      <p id="suggested-hint" class="hint suggested" hidden>切る長さに、原本を測って出した候補を入れました。聴いて確かめ、使うなら「マスタリングを保存してやり直す」を押します（押すまでは使いません。切らないなら欄を空にして保存）。<span id="suggested-note"></span></p>
+      <div class="row">
         <label>目標の音量（LUFS） <input name="target_lufs" inputmode="decimal" autocomplete="off"></label>
         <label>リミッターで削ってよい量（dB） <input name="max_limit_db" inputmode="decimal" autocomplete="off"></label>
       </div>
@@ -68,7 +94,7 @@
         <button type="button" id="plan-save" class="primary">マスタリングを保存してやり直す</button>
       </div>
       <div class="row">
-        <label class="grow">自分のマスターを上げる（前に上げたものも原本も残る）
+        <label class="grow">仕上げ版を上げる（前に上げたものも原本も残る）
           <input type="file" name="master" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
         <button type="button" id="master-upload">上げる</button>
       </div>
@@ -79,12 +105,24 @@
       <button type="button" id="cancel" hidden>やめる</button>
     </div>
     <progress id="progress" max="1" value="0" hidden></progress>
-    <p id="message" role="status"></p>
   </form>
+  </section>
 
-  <section>
-    <h2>録音</h2>
-    <ul id="list" class="list"></ul>
+  <section id="view-pending" hidden>
+    <h2>未公開</h2>
+    <p class="hint">音声待ち・位置待ちの録音と、まだ一度も公開できていない録音（処理中・失敗）</p>
+    <ul id="pending-list" class="list"></ul>
+  </section>
+
+  <section id="view-published" hidden>
+    <h2>公開中</h2>
+    <div class="filters">
+      <input type="search" id="search" placeholder="タイトル・場所・タグ・メモ・ファイル名で探す" autocomplete="off">
+      <div id="source-filter" class="chips"></div>
+      <label class="radio"><input type="checkbox" id="no-photo"> 写真なしだけ</label>
+    </div>
+    <p id="published-count" class="hint"></p>
+    <ul id="published-list" class="list"></ul>
   </section>
 </main>
 <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>

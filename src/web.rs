@@ -410,6 +410,8 @@ async fn create_recording(State(st): State<AppState>, body: axum::body::Bytes) -
 /// 管理画面に返す形。公開ファイルは /admin/preview/ から見られる。
 /// mastering は公開中の MP3 を作ったときの受領書（やり直し中なら前のもの）。
 /// recommended は保存した分類と種類から決めたおすすめの型（plan.profile が無ければ、これで作る）。
+/// suggestion は原本の測定から出した、頭と終わりを切る候補。使う型が操作音を探すときだけ出し、
+/// 画面は「編集」の切る長さの欄に入れておく（保存するまでは使わない）。
 fn admin_view(rec: &Recording, pics: &[Photo]) -> Value {
     json!({
         "id": rec.id, "title": rec.title, "sources": rec.sources, "details": rec.details,
@@ -423,6 +425,9 @@ fn admin_view(rec: &Recording, pics: &[Photo]) -> Value {
         "mastering": rec.mastering,
         "plan": rec.plan,
         "recommended": profiles::recommend(&rec.sources, &rec.details).key,
+        "suggestion": rec.analysis.as_ref()
+            .filter(|_| records::profile_in_use(rec).preset.find_handling_noise)
+            .and_then(plan::suggest),
         // 作り直すと同じ名前のファイルが置き換わるので、rev を付けて前のものを聴かないようにする
         "preview_audio": rec.published_rev.map(|r| format!("preview/{}?v={r}", audio_rel(&rec.id))),
         // ダウンロード（/admin/originals/ は原本のフォルダ）。音声がまだ無ければ null
@@ -536,7 +541,7 @@ async fn put_plan(
         let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
         refuse_waiting(&rec)?;
         if input.plan.use_master && rec.masters.is_empty() {
-            return Err(bad("自分のマスターがまだありません"));
+            return Err(bad("仕上げ版がまだありません"));
         }
         // 原本の長さが分かっていれば、切る長さをここで確かめる（分かっていなければ処理のときに確かめる）
         if let Some(a) = &rec.analysis {
@@ -581,7 +586,7 @@ fn claim_audio(folder: &Path, ext: &str) -> std::io::Result<(String, PathBuf)> {
     Err(std::io::Error::other("空いている名前がありません"))
 }
 
-/// 自分のマスターの名前を、既にあるファイルを上書きせずに押さえる（空のファイルを create_new で作る）。
+/// 仕上げ版の名前を、既にあるファイルを上書きせずに押さえる（空のファイルを create_new で作る）。
 /// 番号は拡張子にかかわらず、今ある master-<n> の次から。
 fn claim_master(folder: &Path, ext: &str) -> std::io::Result<(String, PathBuf)> {
     let last = std::fs::read_dir(folder)?
@@ -615,8 +620,8 @@ fn move_into_claimed(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::remove_file(src)
 }
 
-/// 自分で仕上げたマスターを足し、公開の MP3 をそれで作り直す（音には手を入れない）。
-/// 前に上げたマスターも原本も、そのまま残す。
+/// 仕上げ版（自分で仕上げたファイル）を足し、公開の MP3 をそれで作り直す（音には手を入れない）。
+/// 前に上げた仕上げ版も原本も、そのまま残す。
 async fn upload_master(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -627,7 +632,7 @@ async fn upload_master(
     }
     let input: UploadRef = parse_json(&body)?;
     let out = blocking(move || {
-        let part = take_upload(&st, &input, "マスター")?;
+        let part = take_upload(&st, &input, "仕上げ版")?;
         mastering::probe(&part).map_err(bad)?;
         let conn = db::open(&st.settings.db_path()).map_err(internal)?;
         refuse_waiting(&db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?)?;
@@ -796,7 +801,7 @@ async fn attachment(mut res: Response) -> Response {
 pub fn router(state: AppState) -> Router {
     // ディレクトリへの転送は /admin/preview などの前置きを落とすので、しない
     let preview = ServeDir::new(&state.settings.public_dir).append_index_html_on_directories(false);
-    // 原本・自分のマスターのダウンロード（Range で途中から続けられる）。ファイル名は画面のリンクで付ける
+    // 原本・仕上げ版のダウンロード（Range で途中から続けられる）。ファイル名は画面のリンクで付ける
     let originals: Router = Router::new()
         .fallback_service(
             ServeDir::new(&state.settings.originals_dir).append_index_html_on_directories(false),

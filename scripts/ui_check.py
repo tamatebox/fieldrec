@@ -1,5 +1,5 @@
-"""画面の通しの確認：管理画面でアップロード → 公開ページの地球儀・詳細・絞り込み → スマホの幅
-→ マスタリングの上書き → 写真が先・音声が先の登録。
+"""画面の通しの確認：管理画面でアップロード → 公開ページの地球儀・詳細・絞り込み・編集への入り口 → スマホの幅
+→ 編集で聴く・マスタリングの上書き → 写真が先・音声が先の登録 → 一覧の検索と絞り込み・切る候補。
 
 scripts/ui-check.sh から呼ぶ。引数：サーバーの URL、素材のディレクトリ、スクリーンショットの置き場所。
 失敗したら 0 以外で終わる。
@@ -112,13 +112,19 @@ if shutil.which("sips"):  # macOS だけ。HEIC の中の EXIF も読めるか�
                    capture_output=True)
 
 with sync_playwright() as p:
-    browser = p.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
+    browser = p.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+                                      "--autoplay-policy=no-user-gesture-required"])
     ctx = browser.new_context(viewport={"width": 1280, "height": 860}, locale="ja-JP")
 
     # ---- 管理画面 ----
     page = ctx.new_page()
     watch(page, "admin")
     page.goto(f"{BASE}/admin/")
+    page.wait_for_selector("#main-source button")
+    check(page.inner_text(".tabs a.on").startswith("新しく足す") and page.is_visible("#view-form")
+          and page.is_hidden("#view-published") and page.is_hidden("#back"),
+          "最初は「新しく足す」の画面（一覧は別の画面）")
+    check(page.evaluate("localStorage.getItem('fieldrec-admin')") == "1", "管理画面を開くと、ブラウザに印を残す")
     main = page.locator("#main-source")
     other = page.locator("#other-sources")
     check(other.is_hidden(), "主な音を選ぶまでは、ほかに聞こえる音を出さない")
@@ -168,13 +174,27 @@ with sync_playwright() as p:
     page.wait_for_function(
         "document.querySelector('#message').textContent.includes('アップロードしました')", timeout=60000
     )
-    page.wait_for_selector(".status.ready", timeout=90000)
-    check("公開中" in page.inner_text(".item .status"), "マスタリングが終わると公開中になる")
-    page.click(".item .mastering summary")
-    info = page.inner_text(".item .mastering")
+    check(page.is_visible("#view-form") and page.input_value("input[name=title]") == "",
+          "アップロードしたら、新しく足す画面は空になって続けて足せる")
+    page.wait_for_function("Number(document.querySelector('#count-pending').textContent)"
+                           " + Number(document.querySelector('#count-published').textContent) === 1")
+    check(True, "タブに未公開と公開中の数が出る")
+    page.click(".tabs a[data-view=published]")
+    check(page.url.endswith("#/published") and page.is_visible("#view-published") and page.is_hidden("#view-form"),
+          "「公開中」のタブで一覧の画面になる")
+    published = page.locator("#published-list")
+    published.locator(".status.ready").wait_for(timeout=90000)
+    check("公開中" in published.locator(".item .status").inner_text(), "マスタリングが終わると公開中になる")
+    check(page.inner_text("#count-published") == "1" and page.inner_text("#count-pending") == "0"
+          and page.inner_text("#published-count") == "1 件", "公開すると数が「公開中」に移る")
+    published.locator(".item .mastering summary").click()
+    info = published.locator(".item .mastering").inner_text()
     check("入力" in info and "出力" in info and "dBTP" in info, "マスタリングの記録（入力・ゲイン・出力）が出る")
     page.screenshot(path=str(SHOTS / "admin-list.png"), full_page=True)
-    page.get_by_role("button", name="編集").click()
+    rid = published.locator(".item").get_attribute("data-id")
+    published.get_by_role("link", name="編集").click()
+    check(page.url.endswith(f"#/edit/{rid}") and page.is_visible("#view-form") and page.is_visible("#back"),
+          "「編集」で、その録音の編集の画面になる（一覧へ戻るリンクがある）")
     check(page.input_value("input[name=coords]") == f"{LAT}, {LON}", "編集のときに位置が戻る")
     check(main.locator(".on").inner_text() == "生きもの"
           and other.get_by_role("button", name="自然現象").get_attribute("aria-pressed") == "true",
@@ -182,6 +202,7 @@ with sync_playwright() as p:
     page.fill("input[name=title]", "朝の森")
     page.get_by_role("button", name="情報を保存").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('保存しました')")
+    check(page.url.endswith("#/published") and page.is_visible("#view-published"), "保存すると、来た一覧へ戻る")
 
     # ---- 公開ページ ----
     pub = ctx.new_page()
@@ -254,6 +275,19 @@ with sync_playwright() as p:
     pub.get_by_role("button", name="#タイ").click()
     check("#タイ" in pub.inner_text("#filters"), "タグで絞り込める")
 
+    # 管理画面を開いたブラウザでは、詳細から編集へ行ける
+    pub.goto(f"{BASE}/#{rid}")
+    pub.wait_for_selector("#detail:not([hidden]) .admin-edit")
+    check(pub.get_attribute("#detail .admin-edit", "href") == f"/admin/?edit={rid}",
+          "管理画面を開いたブラウザでは、公開ページの詳細に「編集」が出る")
+    pub.click("#detail .admin-edit")
+    pub.wait_for_function("document.querySelector('#form-title')?.textContent.startsWith('編集：')")
+    check(pub.url.endswith(f"/admin/#/edit/{rid}") and pub.inner_text("#form-title") == "編集：朝の森",
+          "公開ページの「編集」から、その録音の編集を開く")
+    pub.goto(f"{BASE}/admin/#/edit/20990101-abcdef")
+    pub.wait_for_function("document.querySelector('#message').textContent.includes('見つかりません')")
+    check(pub.url.endswith("#/published") and pub.is_visible("#view-published"), "無い録音の編集は、一覧へ回す")
+
     # ---- スマホの幅 ----
     m = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
     mp = m.new_page()
@@ -273,13 +307,17 @@ with sync_playwright() as p:
     mp.click("#list-toggle")
     mp.wait_for_selector(".card")
     mp.screenshot(path=str(SHOTS / "mobile-list.png"))
+    mp.click(".card")
+    mp.wait_for_selector("#detail:not([hidden]) audio")
+    check(mp.locator("#detail .admin-edit").count() == 0, "管理画面を開いていないブラウザには「編集」を出さない")
 
-    # ---- 管理画面：マスタリングの上書き・自分のマスター・ダウンロード ----
-    links = page.eval_on_selector_all(".item .downloads a", "as => as.map(a => [a.textContent, a.getAttribute('href'), a.download])")
+    # ---- 管理画面：編集で聴く・マスタリングの上書き・仕上げ版・ダウンロード ----
+    links = page.eval_on_selector_all("#published-list .item .downloads a",
+                                      "as => as.map(a => [a.textContent, a.getAttribute('href'), a.download])")
     check(any(t == "原本" and h.startswith("originals/") and d.endswith("ZOOM0042.WAV") for t, h, d in links),
           "一覧に原本のダウンロードがあり、元のファイル名で保存する")
     check(any(t == "公開中の MP3" and d.endswith(".mp3") for t, h, d in links), "一覧に公開中の MP3 のダウンロードがある")
-    page.get_by_role("button", name="編集").click()
+    published.get_by_role("link", name="編集").click()
     check(page.is_visible("#mastering") and page.is_hidden("#audio-field") and page.is_visible("input[name=photos]")
           and page.locator("#previews figure.saved").count() == 1,
           "編集のときはマスタリングの欄を出す。音声があれば音声の欄は隠し、写真は足せる（登録した写真も出る）")
@@ -289,6 +327,40 @@ with sync_playwright() as p:
           and page.is_visible("#profiles .recommended[data-key=keep]"),
           "「おすすめに従う」が選ばれ、おすすめの型（音量の変化を残す）に印が付く")
     check("型：音量の変化を残す" in (page.text_content("#mastering-record") or ""), "記録に使った型が出る")
+    check(page.input_value("input[name=trim_start]") == "" and page.is_hidden("#suggested-hint")
+          and page.is_hidden("#use-suggestion"), "切る候補が無ければ、切る欄は空のまま")
+
+    # 原本と公開中の MP3 を聴ける。切る長さは原本を聴きながら入れる
+    check(page.is_visible("#listen") and page.get_attribute("#orig-audio", "src").startswith(f"originals/{rid}/")
+          and page.get_attribute("#mp3-audio", "src").startswith("preview/audio/"),
+          "編集の画面で、原本と公開中の MP3 を聴ける")
+    orig_len = page.evaluate("""() => new Promise((res) => {
+        const a = document.querySelector('#orig-audio');
+        if (a.readyState >= 1) return res(a.duration);
+        a.addEventListener('loadedmetadata', () => res(a.duration), { once: true });
+        a.addEventListener('error', () => res(-1), { once: true });
+        setTimeout(() => res(-2), 20000);
+    })""")
+    check(abs(orig_len - 20) < 0.1, f"原本の長さが読める（{orig_len} 秒）")
+    page.evaluate("document.querySelector('#orig-audio').currentTime = 2.5")
+    page.click("#set-start")
+    page.click("#set-end")
+    check(page.input_value("input[name=trim_start]") == "2.5" and page.input_value("input[name=trim_end]") == "17.5",
+          "「原本の今の位置を入れる」で、頭はその位置、終わりは長さからその位置を引いた秒数になる")
+    page.fill("input[name=trim_end]", "1")
+    page.click("#play-end")
+    stopped = page.evaluate("""() => new Promise((res) => {
+        const a = document.querySelector('#orig-audio');
+        a.addEventListener('pause', () => res(a.currentTime), { once: true });
+        setTimeout(() => res(-1), 15000);
+    })""")
+    check(18.9 <= stopped <= 19.15, f"「切った後の終わりを聴く」は、切る所（19 秒）で止まる（{stopped:.2f} 秒）")
+    page.fill("input[name=trim_start]", "3")
+    page.click("#play-start")
+    page.wait_for_function("!document.querySelector('#orig-audio').paused")
+    at = page.evaluate("(() => { const a = document.querySelector('#orig-audio'); a.pause(); return a.currentTime; })()")
+    check(3 <= at < 4, f"「切った後の頭を聴く」は、切った後の頭から鳴らす（{at:.2f} 秒）")
+    mp3_before = page.get_attribute("#mp3-audio", "src")
     page.check("input[name=profile][value=even]")
     check("既定 -16" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""),
           "型を替えると、空欄の既定の値も替わる")
@@ -297,13 +369,15 @@ with sync_playwright() as p:
     page.fill("input[name=trim_end]", "1")
     page.get_by_role("button", name="マスタリングを保存してやり直す").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('やり直します')")
-    page.wait_for_selector(".status.ready", timeout=90000)
-    page.wait_for_function("document.querySelector('.item .mastering')?.textContent.includes('頭 1.00 秒')", timeout=30000)
-    check(True, "上書きを保存すると、切った長さが記録に出る")
-    check("型：音量をそろえる" in (page.text_content(".item .mastering") or ""), "選んだ型で作り直す")
-    check(page.is_checked("input[name=profile][value=even]"), "選んだ型は、保存した後も選んだまま（おすすめに戻らない）")
-    page.wait_for_function("document.querySelector('#mastering-record').textContent.includes('頭 1.00 秒')", timeout=10000)
+    check(page.is_visible("#view-form"), "マスタリングを保存しても、編集の画面に残る（作り直した MP3 を聴ける）")
+    page.wait_for_function("document.querySelector('#mastering-record').textContent.includes('頭 1.00 秒')", timeout=90000)
     check(True, "処理が終わると、直している欄の記録も新しくなる")
+    check("型：音量をそろえる" in (page.text_content("#mastering-record") or ""), "選んだ型で作り直す")
+    check(page.is_checked("input[name=profile][value=even]"), "選んだ型は、保存した後も選んだまま（おすすめに戻らない）")
+    check(page.get_attribute("#mp3-audio", "src") != mp3_before, "作り直すと、公開中の MP3 のプレーヤーも新しい MP3 になる")
+    page.wait_for_function(
+        "document.querySelector('#published-list .item .mastering')?.textContent.includes('頭 1.00 秒')", timeout=30000)
+    check(True, "上書きを保存すると、一覧の記録にも切った長さが出る")
     page.fill("input[name=target_lufs]", "-24")
     page.press("input[name=target_lufs]", "Enter")
     page.wait_for_timeout(500)
@@ -321,21 +395,26 @@ with sync_playwright() as p:
           "既定に戻すと、型は「おすすめに従う」に、欄は空になる")
     page.set_input_files("input[name=master]", str(WORK / "in/ZOOM0042.WAV"))
     page.get_by_role("button", name="上げる").click()
-    page.wait_for_function("document.querySelector('#message').textContent.includes('自分のマスターで公開し直します')", timeout=60000)
+    page.wait_for_function("document.querySelector('#message').textContent.includes('仕上げ版で公開し直します')", timeout=60000)
     page.wait_for_function(
-        "document.querySelector('.item .status')?.textContent.includes('自分のマスター')", timeout=90000
+        "document.querySelector('#published-list .item .status')?.textContent.includes('仕上げ版')", timeout=90000
     )
     check(page.is_enabled("input[name=source][value=master]") and page.is_checked("input[name=source][value=master]"),
-          "自分のマスターを上げると、それを使う側になる")
+          "仕上げ版を上げると、それを使う側になる")
+    check(page.is_disabled("#set-start") and page.is_disabled("#play-end"), "仕上げ版を使うときは、切る欄のボタンも使わない")
     page.wait_for_function(
-        "document.querySelector('#mastering-record').textContent.includes('自分のマスター（')", timeout=10000
+        "document.querySelector('#mastering-record').textContent.includes('仕上げ版（')", timeout=10000
     )
-    check(True, "自分のマスターで作り終えると、直している欄の記録もそれになる")
-    check(page.locator(".item .downloads a", has_text="自分のマスター").count() == 1, "自分のマスターもダウンロードできる")
+    check(True, "仕上げ版で作り終えると、直している欄の記録もそれになる")
+    check(published.locator(".item .downloads a", has_text="仕上げ版").count() == 1, "仕上げ版もダウンロードできる")
     page.screenshot(path=str(SHOTS / "admin-mastering.png"), full_page=True)
 
     # ---- 管理画面：音声と写真はどちらが先でもよい ----
     page.get_by_role("button", name="やめる").click()
+    check(page.url.endswith("#/published") and page.is_visible("#view-published"), "「やめる」で来た一覧へ戻る")
+    page.click(".tabs a[data-view=new]")
+    check(page.input_value("input[name=title]") == "" and page.is_hidden("#mastering"),
+          "「新しく足す」に移ると、編集していた録音のフォームは空になる")
     # 写真が先（スマホから）：写真の位置と撮った日が入る。音声が無いので音声待ち
     main.get_by_role("button", name="生きもの").click()
     page.fill("input[name=title]", "写真が先")
@@ -346,13 +425,15 @@ with sync_playwright() as p:
     page.get_by_role("button", name="アップロード").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('登録しました（音声待ち）')",
                            timeout=60000)
-    item_a = page.locator(".item", has_text="写真が先")
-    check("音声待ち" in item_a.locator(".status").inner_text(), "写真だけで登録すると、一覧に音声待ちと出る")
+    page.click(".tabs a[data-view=pending]")
+    item_a = page.locator("#pending-list .item", has_text="写真が先")
+    check("音声待ち" in item_a.locator(".status").inner_text() and page.inner_text("#count-pending") == "1",
+          "写真だけで登録すると、未公開の一覧に音声待ちと出る")
     check(item_a.locator(".downloads").count() == 0 and item_a.locator("audio").count() == 0,
           "音声が無いうちは、原本のダウンロードも試聴も出さない")
-    item_a.get_by_role("button", name="編集").click()
-    check(page.is_hidden("#mastering") and page.is_visible("#audio-field") and "音声待ち" in page.inner_text("#waiting"),
-          "待ちの録音の編集では、マスタリングの欄を出さず、音声を足せる")
+    item_a.get_by_role("link", name="編集").click()
+    check(page.is_hidden("#mastering") and page.is_visible("#audio-field") and "音声待ち" in page.inner_text("#waiting")
+          and page.is_hidden("#listen"), "待ちの録音の編集では、マスタリングの欄と試聴を出さず、音声を足せる")
     check(page.locator("#previews figure.saved").count() == 1, "編集のときに登録した写真が出る")
     page.wait_for_function(f"!map.isMoving() && Math.abs(map.getCenter().lat - {KLAT}) < 0.01", timeout=30000)
     check(True, "編集を開くと、地図が録音の位置へ動く")
@@ -361,10 +442,12 @@ with sync_playwright() as p:
     page.screenshot(path=str(SHOTS / "admin-waiting.png"), full_page=True)
     page.get_by_role("button", name="情報を保存").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('そろったので')", timeout=60000)
-    item_a.locator(".status.ready").wait_for(timeout=90000)
-    check(True, "音声を足すと、マスタリングして公開する")
+    check(page.url.endswith("#/pending"), "未公開から開いた編集を保存すると、未公開の一覧へ戻る")
+    published.locator(".item", has_text="写真が先").locator(".status.ready").wait_for(state="attached", timeout=90000)
+    check(page.locator("#pending-list .item").count() == 0, "音声を足すと、マスタリングして公開する（未公開から公開中へ移る）")
 
     # 音声が先（PC から）：ファイル名の日付が入り、後から選んだ写真の日には変わらない。位置が無いので位置待ち
+    page.click(".tabs a[data-view=new]")
     main.get_by_role("button", name="人").click()
     page.fill("input[name=title]", "音声が先")
     page.set_input_files("input[name=audio]", str(x6_wav))
@@ -377,20 +460,121 @@ with sync_playwright() as p:
     page.get_by_role("button", name="アップロード").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('登録しました（位置待ち）')",
                            timeout=60000)
-    item_b = page.locator(".item", has_text="音声が先")
-    check("位置待ち" in item_b.locator(".status").inner_text() and "写真なし" in item_b.locator(".meta").inner_text(),
-          "音声だけで登録すると、一覧に位置待ちと写真なしと出る")
-    item_b.get_by_role("button", name="編集").click()
-    check(page.is_hidden("#mastering") and page.is_hidden("#audio-field"), "音声があれば、待ちでも音声の欄は出さない")
+    page.click(".tabs a[data-view=pending]")
+    item_b = page.locator("#pending-list .item", has_text="音声が先")
+    check("位置待ち" in item_b.locator(".status").inner_text() and item_b.locator(".noimg").inner_text() == "写真なし",
+          "音声だけで登録すると、未公開の一覧に位置待ちと出て、写真の所に「写真なし」の印が出る")
+    item_b.get_by_role("link", name="編集").click()
+    check(page.is_hidden("#mastering") and page.is_hidden("#audio-field") and page.is_visible("#listen")
+          and page.is_hidden("#mp3-field"), "音声があれば、待ちでも音声の欄は出さず、原本は聴ける（MP3 はまだ無い）")
     page.set_input_files("input[name=photos]", str(gps_jpg))
     page.wait_for_selector("#previews img")
     check(page.input_value("input[name=coords]") == f"{LAT}, {LON}", "編集で足した写真の位置が入る")
     page.get_by_role("button", name="情報を保存").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('そろったので')", timeout=60000)
-    item_b.locator(".status.ready").wait_for(timeout=90000)
-    check(item_b.locator("img").count() == 1 and "写真なし" not in item_b.locator(".meta").inner_text(),
+    item_b = published.locator(".item", has_text="音声が先")
+    item_b.locator(".status.ready").wait_for(state="attached", timeout=90000)
+    page.click(".tabs a[data-view=published]")
+    check(item_b.locator("img").count() == 1 and item_b.locator(".noimg").count() == 0,
           "写真を足して位置がそろうと公開し、一覧に写真が出る")
     page.screenshot(path=str(SHOTS / "admin-either.png"), full_page=True)
+
+    # ---- 管理画面：写真の枠（続けて選んでも、合わせて 10 枚まで） ----
+    page.click(".tabs a[data-view=new]")
+    many = []
+    for i in range(6):
+        f = WORK / f"in/IMG_R{i}.jpg"
+        f.write_bytes(plain)
+        many.append(str(f))
+    page.set_input_files("input[name=photos]", many)
+    page.set_input_files("input[name=photos]", many)
+    page.wait_for_function("preparing === 0", timeout=60000)
+    check(page.locator("#previews figure").count() == 10, "読んでいる途中にもう一度選んでも、合わせて 10 枚を超えない")
+    page.evaluate("resetForm()")
+
+    # ---- 管理画面：写真の無い録音・切る候補・一覧の検索と絞り込み ----
+    main.get_by_role("button", name="自然現象").click()
+    page.fill("input[name=title]", "風の端")
+    page.fill("input[name=coords]", "35.0116, 135.7681")
+    page.locator("input[name=coords]").dispatch_event("change")
+    page.set_input_files("input[name=audio]", str(WORK / "in/RUMBLE.WAV"))
+    page.get_by_role("button", name="アップロード").click()
+    page.wait_for_function("document.querySelector('#message').textContent.includes('アップロードしました')", timeout=60000)
+    item_c = published.locator(".item", has_text="風の端")
+    item_c.locator(".status.ready").wait_for(state="attached", timeout=90000)
+    page.click(".tabs a[data-view=published]")
+    check(page.inner_text("#count-published") == "4" and page.inner_text("#count-pending") == "0"
+          and page.inner_text("#published-count") == "4 件", "公開中の一覧に 4 件出る")
+
+    def shown_titles() -> list[str]:
+        return published.locator(".item .title").all_inner_texts()
+
+    page.check("#no-photo")
+    check(shown_titles() == ["風の端"] and page.inner_text("#published-count") == "1 件（全 4 件）"
+          and item_c.locator(".noimg").inner_text() == "写真なし",
+          "「写真なしだけ」で写真の無い録音だけになり、「写真なし」の印が出る")
+    page.uncheck("#no-photo")
+    page.fill("#search", "ZOOM0042")
+    check(shown_titles() == ["朝の森"], "元のファイル名で探せる")
+    page.fill("#search", "doi")
+    check(shown_titles() == ["朝の森"], "場所の名前で探せる（大文字小文字を問わない）")
+    page.fill("#search", "ﾀｲ")
+    check(shown_titles() == ["朝の森"], "半角カタカナで、カタカナのタグを探せる")
+    page.fill("#search", "おおるり")
+    check(shown_titles() == ["朝の森"], "ひらがなで、カタカナの項目の値を探せる")
+    page.fill("#search", "存在しない言葉")
+    check(shown_titles() == [] and "当てはまる録音はありません" in page.inner_text("#published-list"),
+          "当たらなければ、そう出る")
+    page.fill("#search", "")
+    page.locator("#source-filter").get_by_role("button", name="人").click()
+    check(shown_titles() == ["音声が先"], "分類で絞り込める")
+    page.locator("#source-filter").get_by_role("button", name="自然現象").click()
+    check(sorted(shown_titles()) == sorted(["朝の森", "音声が先", "風の端"]), "分類は、どれかが付いていれば出す（ほかに聞こえる音も含む）")
+    page.locator("#source-filter").get_by_role("button", name="人").click()
+    page.locator("#source-filter").get_by_role("button", name="自然現象").click()
+    check(len(shown_titles()) == 4, "絞り込みを外すと全部出る")
+    page.screenshot(path=str(SHOTS / "admin-published.png"), full_page=True)
+
+    item_c.get_by_role("link", name="編集").click()
+    sug = page.evaluate("items.find((r) => r.title === '風の端').suggestion")
+    check(bool(sug) and sug["trim_start"] is not None and sug["trim_end"] is not None, f"切る候補が出る（{sug}）")
+    check(float(page.input_value("input[name=trim_start]")) == sug["trim_start"]
+          and float(page.input_value("input[name=trim_end]")) == sug["trim_end"]
+          and page.is_visible("#suggested-hint") and sug["note"] in page.inner_text("#suggested-hint"),
+          "切る長さを保存していなければ、切る候補が欄に入り、候補だと分かる")
+    page.screenshot(path=str(SHOTS / "admin-suggestion.png"), full_page=True)
+    asked = []
+    page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+    page.fill("input[name=place]", "鴨川")
+    page.get_by_role("button", name="情報を保存").click()
+    page.wait_for_function("document.querySelector('#message').textContent.includes('保存しました')")
+    saved = page.evaluate("fetch('api/recordings').then((r) => r.json()).then((l) => l.find((r) => r.title === '風の端'))")
+    check(not asked and saved["place"] == "鴨川" and (saved["plan"] or {}).get("trim_start") is None,
+          "入れた候補は直しかけに数えず、情報の保存でも使わない（切るのはマスタリングを保存したときだけ）")
+
+    # 画面を移ると、隠れるプレーヤーは止める。同じ録音に戻ると、入れかけの値は残る
+    item_c.locator("audio").evaluate("(a) => a.play()")  # play() は鳴り始めてから返る
+    check(not item_c.locator("audio").evaluate("(a) => a.paused"), "一覧の行の MP3 を鳴らせる")
+    item_c.get_by_role("link", name="編集").click()
+    check(item_c.locator("audio").evaluate("(a) => a.paused"), "一覧から編集へ移ると、一覧の MP3 の再生を止める")
+    page.click("#play-start")
+    page.wait_for_function("!document.querySelector('#orig-audio').paused")
+    page.click("#back")
+    check(page.is_visible("#view-published") and page.evaluate("document.querySelector('#orig-audio').paused"),
+          "編集から一覧へ移ると、原本の再生を止める")
+    item_c.get_by_role("link", name="編集").click()
+    page.fill("input[name=trim_start]", "")
+    page.go_back()
+    page.go_forward()
+    check(page.is_visible("#view-form") and page.input_value("input[name=trim_start]") == "",
+          "一覧を見て同じ録音の編集に戻ると、入れかけの値が残る")
+    # 候補があるのに空で保存すると「切らない」と決めたものとして 0 を残し、候補を入れ直さない
+    page.fill("input[name=trim_end]", "")
+    page.get_by_role("button", name="マスタリングを保存してやり直す").click()
+    page.wait_for_function("document.querySelector('#message').textContent.includes('やり直します')")
+    check(page.input_value("input[name=trim_start]") == "0" and page.input_value("input[name=trim_end]") == "0"
+          and page.is_hidden("#suggested-hint"), "候補があるのに切る欄を空で保存すると、0 を残して候補を入れ直さない")
+    page.wait_for_function("items.find((r) => r.title === '風の端')?.status === 'ready'", timeout=90000)
     browser.close()
 
 check(not errors, "画面のエラーが無い")

@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::db::{Photo, Recording};
 use crate::plan;
-use crate::profiles;
+use crate::profiles::{self, Profile};
 use crate::sources;
 
 pub const TITLE_MAX: usize = 120;
@@ -148,8 +148,12 @@ pub fn validate_new(input: &MetaInput) -> Result<Meta, String> {
 }
 
 /// 使う型（型を選んでいなければ、分類と種類から決めたおすすめの型）。
+pub fn profile_in_use(rec: &Recording) -> &'static Profile {
+    plan::choose(profiles::recommend(&rec.sources, &rec.details), &rec.plan)
+}
+
 fn profile_of(rec: &Recording) -> &'static str {
-    plan::choose(profiles::recommend(&rec.sources, &rec.details), &rec.plan).key
+    profile_in_use(rec).key
 }
 
 /// 編集。渡された項目だけを rec に当てる。分類や種類を直して使う型が変わり、マスタリングを
@@ -232,7 +236,7 @@ pub fn write_meta_json(folder: &Path, rec: &Recording, pics: &[Photo]) -> std::i
         "tags": rec.tags, "note": rec.note, "lat": rec.lat, "lon": rec.lon, "place": rec.place,
         "recorded_on": rec.recorded_on, "audio_file": rec.audio_file, "audio_name": rec.audio_name,
         "created_at": rec.created_at,
-        // 自分のマスター（master-<n>.<拡張子>）と、マスタリングの上書き（use_master なら最後のマスターを公開）
+        // 仕上げ版（master-<n>.<拡張子>）と、マスタリングの上書き（use_master なら最後の仕上げ版を公開）
         "masters": rec.masters, "plan": rec.plan,
         "photos": pics.iter().map(|p| json!({"file": p.file, "name": p.name})).collect::<Vec<_>>(),
     });

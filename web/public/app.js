@@ -306,8 +306,14 @@ function renderDetail(r) {
     controls: true, preload: 'metadata', src: r.audio, controlslist: 'nodownload noplaybackrate',
     oncontextmenu: (e) => e.preventDefault(),
   });
+  // 管理画面を開いたことのあるブラウザ（印がある）にだけ、この録音の編集への入り口を出す。
+  // 印は見た目だけのもので、/admin は Access が守る。サーバーには何も聞かない
+  let admin = false;
+  try { admin = localStorage.getItem('fieldrec-admin') === '1'; } catch { /* 読めなければ出さない */ }
   fill($('#detail'),
-    el('button', { class: 'back', onclick: close }, listOpen ? '← 一覧へ' : '← 地図へ'),
+    el('div', { class: 'detail-top' },
+      el('button', { class: 'back', onclick: close }, listOpen ? '← 一覧へ' : '← 地図へ'),
+      admin ? el('a', { class: 'admin-edit', href: `/admin/?edit=${encodeURIComponent(r.id)}` }, '編集') : null),
     r.photos.length ? gallery(r.photos) : null,
     el('h2', {}, r.title),
     // 主な音、続いてほかに聞こえる音。点と名前は折り返しで離さない
