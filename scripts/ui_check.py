@@ -412,6 +412,8 @@ with sync_playwright() as p:
     check("型：音量の変化を残す" in (page.text_content("#mastering-record") or ""), "記録に使った型が出る")
     check(page.input_value("input[name=trim_start]") == "" and page.is_hidden("#suggested-hint")
           and page.is_hidden("#use-suggestion"), "切る候補が無ければ、切る欄は空のまま")
+    check(page.is_disabled("#play-cut-start") and page.is_disabled("#play-cut-end"),
+          "切る長さが空なら、「切る部分を聴く」は押せない（切る部分が無い）")
 
     # 原本と公開中の MP3 を聴ける。切る長さは原本を聴きながら入れる
     check(page.is_visible("#listen") and page.get_attribute("#orig-audio", "src").startswith(f"originals/{rid}/")
@@ -431,18 +433,31 @@ with sync_playwright() as p:
     check(page.input_value("input[name=trim_start]") == "2.5" and page.input_value("input[name=trim_end]") == "17.5",
           "「原本の今の位置を入れる」で、頭はその位置、終わりは長さからその位置を引いた秒数になる")
     page.fill("input[name=trim_end]", "1")
-    page.click("#play-end")
-    stopped = page.evaluate("""() => new Promise((res) => {
-        const a = document.querySelector('#orig-audio');
-        a.addEventListener('pause', () => res(a.currentTime), { once: true });
-        setTimeout(() => res(-1), 15000);
-    })""")
-    check(18.9 <= stopped <= 19.15, f"「切った後の終わりを聴く」は、切る所（19 秒）で止まる（{stopped:.2f} 秒）")
     page.fill("input[name=trim_start]", "3")
-    page.click("#play-start")
-    page.wait_for_function("!document.querySelector('#orig-audio').paused")
-    at = page.evaluate("(() => { const a = document.querySelector('#orig-audio'); a.pause(); return a.currentTime; })()")
-    check(3 <= at < 4, f"「切った後の頭を聴く」は、切った後の頭から鳴らす（{at:.2f} 秒）")
+    # 「切る部分を聴く」は切り落とす音そのもの：頭は 0 秒から切る所（3 秒）まで、終わりは切る所（19 秒）から最後まで
+    listen_from = """() => {
+        const a = document.querySelector('#orig-audio');
+        window.heard = {};
+        a.addEventListener('playing', () => { heard.from = a.currentTime; }, { once: true });
+        a.addEventListener('pause', () => { heard.to = a.currentTime; heard.ended = a.ended; }, { once: true });
+    }"""
+    page.evaluate(listen_from)
+    page.click("#play-cut-start")
+    page.wait_for_function("window.heard.to !== undefined", timeout=15000)
+    heard = page.evaluate("window.heard")
+    check(heard["from"] < 0.3 and 2.9 <= heard["to"] <= 3.15,
+          f"頭の「切る部分を聴く」は、0 秒から切る所まで鳴らして止める（{heard['from']:.2f}〜{heard['to']:.2f} 秒）")
+    page.evaluate(listen_from)
+    page.click("#play-cut-end")
+    page.wait_for_function("window.heard.to !== undefined", timeout=15000)
+    heard = page.evaluate("window.heard")
+    check(18.9 <= heard["from"] <= 19.2 and heard["ended"],
+          f"終わりの「切る部分を聴く」は、切る所から最後まで鳴らす（{heard['from']:.2f} 秒から、最後まで：{heard['ended']}）")
+    page.fill("input[name=trim_start]", "")
+    check(page.is_disabled("#play-cut-start") and page.is_enabled("#play-cut-end"),
+          "頭を切る長さを消すと、頭の「切る部分を聴く」だけ押せなくなる")
+    page.click("#set-start")
+    check(page.is_enabled("#play-cut-start"), "「原本の今の位置を入れる」で長さが入ると、また押せる")
     mp3_before = page.get_attribute("#mp3-audio", "src")
     page.check("input[name=profile][value=even]")
     check("既定 -16" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""),
@@ -476,6 +491,8 @@ with sync_playwright() as p:
     check(page.is_checked("input[name=profile][value='']") and page.input_value("input[name=trim_start]") == ""
           and "既定 -20" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""),
           "既定に戻すと、型は「おすすめに従う」に、欄は空になる")
+    check(page.is_disabled("#play-cut-start") and page.is_disabled("#play-cut-end"),
+          "既定に戻すと、「切る部分を聴く」は押せない")
     page.set_input_files("input[name=master]", str(WORK / "in/ZOOM0042.WAV"))
     page.get_by_role("button", name="上げる").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('仕上げ版で公開し直します')", timeout=60000)
@@ -484,7 +501,8 @@ with sync_playwright() as p:
     )
     check(page.is_enabled("input[name=source][value=master]") and page.is_checked("input[name=source][value=master]"),
           "仕上げ版を上げると、それを使う側になる")
-    check(page.is_disabled("#set-start") and page.is_disabled("#play-end"), "仕上げ版を使うときは、切る欄のボタンも使わない")
+    check(all(page.is_disabled(b) for b in ("#set-start", "#set-end", "#play-cut-start", "#play-cut-end")),
+          "仕上げ版を使うときは、切る欄のボタンも使わない")
     page.wait_for_function(
         "document.querySelector('#mastering-record').textContent.includes('仕上げ版（')", timeout=10000
     )
@@ -663,8 +681,11 @@ with sync_playwright() as p:
     check(bool(sug) and sug["trim_start"] is not None and sug["trim_end"] is not None, f"切る候補が出る（{sug}）")
     check(float(page.input_value("input[name=trim_start]")) == sug["trim_start"]
           and float(page.input_value("input[name=trim_end]")) == sug["trim_end"]
-          and page.is_visible("#suggested-hint") and sug["note"] in page.inner_text("#suggested-hint"),
-          "切る長さを保存していなければ、切る候補が欄に入り、候補だと分かる")
+          and page.is_visible("#suggested-hint") and sug["note"] not in page.inner_text("#suggested-hint")
+          and sug["note"] in page.inner_text("#mastering-record"),
+          "切る長さを保存していなければ、切る候補が欄に入り、候補だと分かる（なぜ出たかは記録にだけ出す）")
+    check(page.is_enabled("#play-cut-start") and page.is_enabled("#play-cut-end"),
+          "候補が欄に入ると、「切る部分を聴く」を押せる")
     page.screenshot(path=str(SHOTS / "admin-suggestion.png"), full_page=True)
     asked = []
     page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
@@ -680,7 +701,7 @@ with sync_playwright() as p:
     check(not item_c.locator("audio").evaluate("(a) => a.paused"), "一覧の行の MP3 を鳴らせる")
     item_c.get_by_role("link", name="編集").click()
     check(item_c.locator("audio").evaluate("(a) => a.paused"), "一覧から編集へ移ると、一覧の MP3 の再生を止める")
-    page.click("#play-start")
+    page.locator("#orig-audio").evaluate("(a) => a.play()")
     page.wait_for_function("!document.querySelector('#orig-audio').paused")
     page.click("#back")
     check(page.is_visible("#view-published") and page.evaluate("document.querySelector('#orig-audio').paused"),
@@ -697,6 +718,11 @@ with sync_playwright() as p:
     page.wait_for_function("document.querySelector('#message').textContent.includes('やり直します')")
     check(page.input_value("input[name=trim_start]") == "0" and page.input_value("input[name=trim_end]") == "0"
           and page.is_hidden("#suggested-hint"), "候補があるのに切る欄を空で保存すると、0 を残して候補を入れ直さない")
+    check(page.is_disabled("#play-cut-start") and page.is_disabled("#play-cut-end"),
+          "切る長さが 0 なら、「切る部分を聴く」は押せない")
+    page.click("#use-suggestion")
+    check(float(page.input_value("input[name=trim_start]")) == sug["trim_start"] and page.is_enabled("#play-cut-start")
+          and page.is_enabled("#play-cut-end"), "「切る候補を入れる」で候補が入ると、「切る部分を聴く」を押せる")
     page.wait_for_function("items.find((r) => r.title === '風の端')?.status === 'ready'", timeout=90000)
 
     # 英語の無い録音も英語のページに出し、文は日本語のまま lang="ja" を付けて出す

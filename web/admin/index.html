@@ -101,14 +101,14 @@
       <div class="trim">
         <label>頭を切る（秒） <input name="trim_start" inputmode="decimal" autocomplete="off"></label>
         <button type="button" id="set-start">原本の今の位置を入れる</button>
-        <button type="button" id="play-start">切った後の頭を聴く</button>
+        <button type="button" id="play-cut-start">切る部分を聴く</button>
       </div>
       <div class="trim">
         <label>終わりを切る（秒） <input name="trim_end" inputmode="decimal" autocomplete="off"></label>
         <button type="button" id="set-end">原本の今の位置を入れる</button>
-        <button type="button" id="play-end">切った後の終わりを聴く</button>
+        <button type="button" id="play-cut-end">切る部分を聴く</button>
       </div>
-      <p id="suggested-hint" class="hint suggested" hidden>切る長さに、原本を測って出した候補を入れました。聴いて確かめ、使うなら「マスタリングを保存してやり直す」を押します（押すまでは使いません。切らないなら欄を空にして保存）。<span id="suggested-note"></span></p>
+      <p id="suggested-hint" class="hint suggested" hidden>切る長さに候補を入れました（まだ使っていません）。「切る部分を聴く」で確かめ、よければ「マスタリングを保存してやり直す」。切らないなら欄を空にして保存</p>
       <div class="row">
         <label>目標の音量（LUFS） <input name="target_lufs" inputmode="decimal" autocomplete="off"></label>
         <label>リミッターで削ってよい量（dB） <input name="max_limit_db" inputmode="decimal" autocomplete="off"></label>

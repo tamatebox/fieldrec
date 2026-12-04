@@ -10,7 +10,6 @@ const CHUNK = 32 * 1024 * 1024; // Cloudflare の上限（100MB）より小さ�
 const LARGE = 1600;
 const SMALL = 480;
 const PHOTOS_MAX = 10;
-const TAIL_S = 5; // 「切った後の終わりを聴く」で、切る所の何秒前から聴くか
 const STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const STATUS = { processing: '処理中', ready: '公開中', failed: '失敗' };
 const ID = /^\d{8}-[0-9a-f]{6}$/; // records::is_id と同じ形
@@ -59,7 +58,7 @@ let itemsJson = ''; // 描いた一覧（変わっていなければ描き直さ
 let lastList = 'published'; // 編集から戻る一覧
 let shownHash = ''; // 出している画面の #
 let planBaseline = null; // マスタリングの欄を描いたときの値（直しかけかどうかを比べる）
-let stopAt = null; // 原本をここ（秒）で止める（「切った後の終わりを聴く」）
+let stopAt = null; // 原本をここ（秒）で止める（頭の「切る部分を聴く」）
 
 function message(text, isError = false) {
   const m = $('#message');
@@ -1125,8 +1124,20 @@ function syncSource() {
   for (const k of OVERRIDES) inputs[k].disabled = master;
   for (const radio of form.querySelectorAll('input[name=profile]')) radio.disabled = master;
   // 仕上げ版を使うときは切らないので、切る欄のボタンも使わない
-  for (const id of ['#use-suggestion', '#set-start', '#set-end', '#play-start', '#play-end']) $(id).disabled = master;
+  for (const id of ['#use-suggestion', '#set-start', '#set-end']) $(id).disabled = master;
+  syncCutButtons();
 }
+
+// 「切る部分を聴く」は、切る長さが 0 より大きいときだけ押せる（空や 0 なら切る部分が無い）。
+// 押せない理由を画面の上の知らせで伝えても、切る欄を見ている間は画面の外にあって気づけないので、押せなくする。
+// 欄の値を JS で入れたとき（input が起きない）も呼ぶ
+function syncCutButtons() {
+  const master = inputs.source.value === 'master';
+  for (const [k, id] of [['trim_start', '#play-cut-start'], ['trim_end', '#play-cut-end']]) {
+    $(id).disabled = master || !(Number(inputs[k].value.trim()) > 0);
+  }
+}
+for (const k of ['trim_start', 'trim_end']) inputs[k].addEventListener('input', syncCutButtons);
 
 // 切る候補に、切る長さがあるか（短い録音では、山があっても切る長さが出ない）
 const hasCut = (s) => Boolean(s && (s.trim_start != null || s.trim_end != null));
@@ -1149,7 +1160,6 @@ function renderMastering(r) {
   $('#mastering').hidden = !r || r.status === 'waiting';
   renderRecord(r);
   $('#suggested-hint').hidden = true;
-  $('#suggested-note').textContent = '';
   planBaseline = null;
   if (!r) return;
   const p = r.plan || {};
@@ -1165,8 +1175,8 @@ function renderMastering(r) {
     for (const k of ['trim_start', 'trim_end']) {
       if (p[k] == null && s[k] != null) { inputs[k].value = s[k]; filled = true; }
     }
+    // なぜ候補が出たかは、上の「マスタリングの記録」に出ている（ここでは繰り返さない）
     $('#suggested-hint').hidden = !filled;
-    $('#suggested-note').textContent = s.note;
   }
   // 型を選んでいなければ「おすすめに従う」（おすすめの型で作る）
   chooseProfile(p.profile ?? '');
@@ -1220,12 +1230,14 @@ $('#use-suggestion').addEventListener('click', () => {
   if (!s) return;
   if (s.trim_start != null) inputs.trim_start.value = s.trim_start;
   if (s.trim_end != null) inputs.trim_end.value = s.trim_end;
+  syncCutButtons();
 });
 
 $('#plan-reset').addEventListener('click', () => {
   for (const k of OVERRIDES) inputs[k].value = '';
   chooseProfile('');
   syncDefaults();
+  syncCutButtons();
   $('#suggested-hint').hidden = true;
 });
 
@@ -1317,26 +1329,29 @@ function play(at, until = null) {
 
 $('#set-start').addEventListener('click', () => {
   inputs.trim_start.value = round2(origAudio.currentTime);
+  syncCutButtons();
 });
 
 $('#set-end').addEventListener('click', () => {
   const d = origDuration();
   if (!d) { message('原本の長さがまだ分かりません。少し待つか、一度再生してください', true); return; }
   inputs.trim_end.value = round2(Math.max(0, d - origAudio.currentTime));
+  syncCutButtons();
 });
 
-// 切った後の頭から聴く
-$('#play-start').addEventListener('click', () => {
+// 切り落とす部分そのものを聴く（操作音か、残したい音か）。頭は 0 秒から切る所まで。
+// 切る長さが空や 0 のときは押せない（syncCutButtons）
+$('#play-cut-start').addEventListener('click', () => {
   const v = trimValue('trim_start');
-  if (v != null) play(v);
+  if (v) play(0, v);
 });
 
-// 切った後の終わりの手前から聴き、切る所で止める
-$('#play-end').addEventListener('click', () => {
+// 終わりは切る所から最後まで
+$('#play-cut-end').addEventListener('click', () => {
   const d = origDuration();
   if (!d) { message('原本の長さがまだ分かりません。少し待つか、一度再生してください', true); return; }
   const v = trimValue('trim_end');
-  if (v != null) play(d - v - TAIL_S, d - v);
+  if (v) play(d - v);
 });
 
 // 止める所を過ぎていたら止める
