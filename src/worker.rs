@@ -4,6 +4,9 @@
 //! MP3 にするだけ（mastering::render_master）。作った MP3 は一時ファイルに書き、
 //! rev が始めたときのままであることを DB の書き込みロックの中で確かめてから、公開の MP3 と置き換える。
 //! 途中でやり直しが積まれたら（rev が変わったら）、次の段に進まずにやめる。
+//!
+//! 公開した録音には、録ったままの MP3（raw。公開ページの「Original」）も 1 回だけ作る。原本は変わらないので、
+//! マスタリングをやり直しても作り直さない。起動したときは、公開中で raw の無い録音の分を作る。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,16 +22,21 @@ use crate::db::{self, Recording};
 use crate::mastering::{self, CANCELLED};
 use crate::plan;
 use crate::profiles;
-use crate::publish::{Publisher, audio_rel};
+use crate::publish::{Publisher, audio_rel, raw_rel};
 
 pub fn start(settings: Arc<Settings>, publisher: Arc<Publisher>) -> (Sender<String>, JoinHandle<()>) {
     let (tx, rx) = channel::<String>();
-    // 途中で止まったものをやり直す
-    if let Ok(conn) = db::open(&settings.db_path())
-        && let Ok(recs) = db::list(&conn, Some(db::PROCESSING))
-    {
-        for r in recs {
-            let _ = tx.send(r.id);
+    // 途中で止まったものをやり直し、公開中で raw の無いものは raw を作る
+    if let Ok(conn) = db::open(&settings.db_path()) {
+        let mut ids: Vec<String> =
+            db::list(&conn, Some(db::PROCESSING)).unwrap_or_default().into_iter().map(|r| r.id).collect();
+        for r in db::list_published(&conn).unwrap_or_default() {
+            if !settings.public_dir.join(raw_rel(&r.id)).is_file() && !ids.contains(&r.id) {
+                ids.push(r.id);
+            }
+        }
+        for id in ids {
+            let _ = tx.send(id);
         }
     }
     let handle = std::thread::Builder::new()
@@ -96,7 +104,65 @@ fn master_own(
     Ok((duration, receipt))
 }
 
+/// 処理中ならマスタリングし、その後、公開していて raw がまだ無ければ raw を作る。
 pub fn process(settings: &Settings, publisher: &Publisher, id: &str) -> Result<(), String> {
+    let mastered = master(settings, publisher, id);
+    if let Err(e) = make_raw(settings, publisher, id) {
+        eprintln!("raw を作れなかった: {id}: {e}");
+    }
+    mastered
+}
+
+/// 録ったままの MP3 を作る。公開していない（一度も MP3 ができていない）録音と、もうあるものは作らない。
+/// 置くのは、書き込みロックの中で録音がまだあることを確かめてから（消す処理は、DB から消した後に公開のファイルを消す）。
+fn make_raw(settings: &Settings, publisher: &Publisher, id: &str) -> Result<(), String> {
+    let conn = db::open(&settings.db_path()).map_err(|e| e.to_string())?;
+    let Some(rec) = db::get(&conn, id).map_err(|e| e.to_string())? else { return Ok(()) };
+    drop(conn);
+    let dst = settings.public_dir.join(raw_rel(id));
+    if rec.published_rev.is_none() || !rec.has_audio() || dst.is_file() {
+        return Ok(());
+    }
+    let src = settings.originals_dir.join(id).join(&rec.audio_file);
+    let tmp = dst.with_extension("mp3.tmp");
+    let gone =
+        || db::open(&settings.db_path()).and_then(|c| db::rev(&c, id)).map(|r| r.is_none()).unwrap_or(false);
+    let made = mastering::probe(&src).and_then(|pr| mastering::render_raw(&src, &tmp, &pr, &gone)).and_then(
+        |gain| {
+            let mut conn = db::open(&settings.db_path()).map_err(|e| e.to_string())?;
+            Ok(place_raw(&mut conn, id, &tmp, &dst)?.then_some(gain))
+        },
+    );
+    match made {
+        Ok(Some(gain)) => {
+            eprintln!("raw を作った: {id}（{gain:+.1} dB）");
+            publisher.rebuild();
+            Ok(())
+        }
+        Ok(None) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            if e == CANCELLED { Ok(()) } else { Err(e) }
+        }
+    }
+}
+
+/// 書き込みロックの中で録音がまだあることを確かめてから、raw を tmp から置く。置いたら true、
+/// 消されていたら false（何も変えない）。
+fn place_raw(conn: &mut rusqlite::Connection, id: &str, tmp: &Path, dst: &Path) -> Result<bool, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    if db::get(&tx, id).map_err(|e| e.to_string())?.is_none() {
+        return Ok(false);
+    }
+    std::fs::rename(tmp, dst).map_err(|e| format!("raw の MP3 を置けません: {e}"))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn master(settings: &Settings, publisher: &Publisher, id: &str) -> Result<(), String> {
     let conn = db::open(&settings.db_path()).map_err(|e| e.to_string())?;
     let Some(rec) = db::get(&conn, id).map_err(|e| e.to_string())? else { return Ok(()) };
     if rec.status != db::PROCESSING {
@@ -198,5 +264,21 @@ mod tests {
         let now = db::get(&conn, &rec.id).unwrap().unwrap();
         assert_eq!((now.status.as_str(), now.published_rev), (db::READY, Some(1)));
         assert!(!tmp.exists() && dst.exists());
+    }
+
+    #[test]
+    fn raw_is_placed_only_while_the_recording_exists() {
+        let (dir, mut conn, rec) = db::tests::setup();
+        let tmp = dir.path().join("x.raw.mp3.tmp");
+        let dst = dir.path().join("x.raw.mp3");
+        std::fs::write(&tmp, b"mp3").unwrap();
+        assert!(place_raw(&mut conn, &rec.id, &tmp, &dst).unwrap());
+        assert!(!tmp.exists() && dst.exists());
+        // 消された録音には置かない（消す処理が公開のファイルを消した後に、残らないように）
+        std::fs::write(&tmp, b"mp3").unwrap();
+        std::fs::remove_file(&dst).unwrap();
+        db::delete(&conn, &rec.id).unwrap();
+        assert!(!place_raw(&mut conn, &rec.id, &tmp, &dst).unwrap());
+        assert!(tmp.exists() && !dst.exists());
     }
 }

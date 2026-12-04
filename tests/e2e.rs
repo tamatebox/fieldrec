@@ -143,6 +143,29 @@ fn read_index(public: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(public.join("data/recordings.json")).unwrap()).unwrap()
 }
 
+/// 公開の一覧で、その録音の properties が ok を満たすまで待って返す。
+/// 一覧は DB を書いた後に書き直すので、ready になった直後はまだ前のままのことがある。
+fn wait_props(public: &Path, id: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    let start = Instant::now();
+    loop {
+        if let Ok(bytes) = std::fs::read(public.join("data/recordings.json"))
+            && let Ok(index) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(f) =
+                index["features"].as_array().and_then(|a| a.iter().find(|f| f["properties"]["id"] == id))
+            && ok(&f["properties"])
+        {
+            return f["properties"].clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(90), "時間切れ（{what}）: {id}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// 録ったままの MP3（raw）ができて公開の一覧に載るまで待つ。raw はマスタリングを終えて公開した後に作る。
+fn wait_raw(public: &Path, id: &str) -> Value {
+    wait_props(public, id, "raw", |p| !p["raw"].is_null())
+}
+
 #[test]
 fn upload_master_publish_edit_delete() {
     if !have("ffmpeg") || !have("ffprobe") {
@@ -242,6 +265,18 @@ fn upload_master_publish_edit_delete() {
     // ディレクトリへの転送はしない（前置きの /admin/preview が落ちた先へ飛ぶので）
     assert_eq!(c.json("GET", "/admin/preview/audio", None).0, 404);
     assert!(public.join(format!("photos/{id}-0.jpg")).exists());
+    // 録ったままの MP3（raw）：頭も終わりも切らず、音量も変えない（24bit の原本は 0 dBFS を超えないので下げない）
+    let props = wait_raw(&public, &id);
+    assert_eq!(
+        (&props["raw"], &props["raw_offset"]),
+        (&json!(format!("audio/{id}.raw.mp3")), &json!(0.0)),
+        "{props}"
+    );
+    let raw = public.join(format!("audio/{id}.raw.mp3"));
+    let (raw_loud, orig_loud) =
+        (mastering::measure(&raw, &[]).unwrap(), mastering::measure(&wav, &[]).unwrap());
+    assert!((raw_loud.i.unwrap() - orig_loud.i.unwrap()).abs() < 0.5, "{raw_loud:?} {orig_loud:?}");
+    assert!((mastering::probe(&raw).unwrap().duration - 8.0).abs() < 0.1);
     // 原本はそのまま残り、メタデータの写しがある
     assert_eq!(std::fs::read(originals.join(&id).join("audio.wav")).unwrap(), std::fs::read(&wav).unwrap());
     assert!(originals.join(&id).join("photo-0.heic").exists());
@@ -311,7 +346,7 @@ fn upload_master_publish_edit_delete() {
     let (status, _) = c.json("DELETE", &format!("/admin/api/recordings/{id}"), None);
     assert_eq!(status, 204);
     assert_eq!(read_index(&public)["features"], json!([]));
-    assert!(!mp3.exists());
+    assert!(!mp3.exists() && !raw.exists());
     assert!(!originals.join(&id).exists());
     assert_eq!(std::fs::read_dir(originals.join("_deleted")).unwrap().count(), 1);
 }
@@ -487,6 +522,85 @@ fn create(c: &Client, uid: &str, path: &Path, source: &str) -> String {
     created["id"].as_str().unwrap().to_string()
 }
 
+/// 録ったままの MP3（raw。画面では Original）：0 dBFS を超える原本（32bit float など）だけは、割れないところまで
+/// 下げる。整数の原本は、いちばん端の値（16bit の -32768）まで振れていても下げない。頭を切ると、手を入れた MP3 と
+/// ずれる秒数を一覧に出す。マスタリングをやり直しても作り直さない。起動したときは、公開中で raw の無いものを作る。
+/// （素材は決まった形の合成の音）
+#[test]
+fn raw_is_the_original_as_recorded() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]);
+    let public = s.public_dir.clone();
+    let addr = serve(s, None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    // 32bit float で、ピークが +6 dBFS ある音
+    let wav = tmp.path().join("over.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=2*sin(2*PI*440*t):s=48000:d=6",
+        "-c:a",
+        "pcm_f32le",
+        wav.to_str().unwrap(),
+    ]);
+    let id = create(&c, "bf8fad5b-d9cb-469f-a165-70867728950e", &wav, "anthrophony");
+    c.wait_status(&id, "ready");
+    let props = wait_raw(&public, &id);
+    assert_eq!(props["raw_offset"], 0.0, "{props}");
+    let raw = public.join(format!("audio/{id}.raw.mp3"));
+    let loud = mastering::measure(&raw, &[]).unwrap();
+    // ピークは -1.0 dBFS まで下げてある（MP3 にすると少し出ることがある）。下げた分だけ小さい
+    assert!(loud.tp.unwrap() <= mastering::PEAK_MAX_DBTP + 0.5, "{loud:?}");
+    let orig = mastering::measure(&wav, &[]).unwrap();
+    assert!((orig.i.unwrap() - loud.i.unwrap() - 7.0).abs() < 1.0, "{orig:?} {loud:?}");
+
+    // 16bit で -32768 まで振れている（割れて録れた）原本は、0 dBFS を超えないので下げない
+    let s16 = tmp.path().join("clipped16.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=-1.5*sin(2*PI*440*t):s=48000:d=4",
+        "-c:a",
+        "pcm_s16le",
+        s16.to_str().unwrap(),
+    ]);
+    let id16 = create(&c, "cf8fad5b-d9cb-469f-a165-70867728950e", &s16, "anthrophony");
+    c.wait_status(&id16, "ready");
+    wait_raw(&public, &id16);
+    let (raw16, orig16) = (
+        mastering::measure(&public.join(format!("audio/{id16}.raw.mp3")), &[]).unwrap(),
+        mastering::measure(&s16, &[]).unwrap(),
+    );
+    assert!((raw16.i.unwrap() - orig16.i.unwrap()).abs() < 0.3, "{raw16:?} {orig16:?}");
+
+    // 頭を 1.5 秒切ると、手を入れた MP3 は raw より 1.5 秒遅れて始まる。続けてもう 1 回やり直す
+    // （処理は 1 件ずつなので、2 回目が終われば 1 回目の後の raw の確かめも済んでいる）。raw は作り直さない
+    let made = std::fs::metadata(&raw).unwrap().modified().unwrap();
+    let plan_url = format!("/admin/api/recordings/{id}/plan");
+    assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": {"trim_start": 1.5}}))).0, 200);
+    c.wait_status(&id, "ready");
+    wait_props(&public, &id, "raw_offset 1.5", |p| p["raw_offset"] == 1.5);
+    assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"trim_start": 1.0}}))).0, 200);
+    c.wait_status(&id, "ready");
+    wait_props(&public, &id, "raw_offset 1.0", |p| p["raw_offset"] == 1.0);
+    assert_eq!(std::fs::metadata(&raw).unwrap().modified().unwrap(), made);
+
+    // raw が無くなっていても、起動し直すと作る
+    std::fs::remove_file(&raw).unwrap();
+    serve(settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]), None);
+    let start = Instant::now();
+    while !raw.is_file() {
+        assert!(start.elapsed() < Duration::from_secs(90), "起動し直しても raw ができない");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// 8kHz の受信の録音のように、サンプルの間に大きなピークが出る素材でも、MP3 の真のピークを上限の下に収める。
 /// （素材は決まった形の合成の音。前のコードは、48kHz にする前にサンプルのピークでリミットしていたので、
 /// この素材で 0 dBTP まで出ていた）
@@ -630,6 +744,7 @@ fn plan_own_master_and_downloads() {
     assert!((rec["duration"].as_f64().unwrap() - 6.0).abs() < 0.1, "{rec}");
     assert_eq!(rec["mastering"]["plan"]["trim_start"], 1.0);
     assert_eq!((&rec["mastering"]["plan"]["profile"], &rec["recommended"]), (&json!("even"), &json!("keep")));
+    wait_props(&public, &id, "raw_offset 1.0", |p| p["raw_offset"] == 1.0);
     let loud = mastering::measure(&mp3, &[]).unwrap();
     assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
     // 古い rev の画面からは保存できない。範囲外や、長すぎる切り方、まだ無い仕上げ版も断る
@@ -684,6 +799,8 @@ fn plan_own_master_and_downloads() {
     );
     assert_eq!(stream_count(&mp3), 1);
     assert_eq!(audio_md5(&mp3), audio_md5(&mine));
+    // 仕上げ版は頭を切っていないので、raw とのずれは 0
+    wait_props(&public, &id, "raw_offset 0", |p| p["raw_offset"] == 0.0);
 
     // もう 1 つ上げると master-2 になり、前の仕上げ版も原本もそのまま残る
     c.upload("af8fad5b-d9cb-469f-a165-70867728950e", &wav);

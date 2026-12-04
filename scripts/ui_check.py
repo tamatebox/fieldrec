@@ -249,6 +249,36 @@ with sync_playwright() as p:
     check(published.locator(".item .badge").count() == 0, "英語がそろうと、一覧の印が消える")
 
     # ---- 公開ページ ----
+    # raw（録ったままの MP3。画面では Original）は、公開した後に作る。一覧に載るまで待ってから開く
+    def raw_listed(offset=None):
+        for _ in range(300):
+            props = page.evaluate("fetch('/data/recordings.json', { cache: 'no-store' }).then((r) => r.json())"
+                                  f".then((d) => d.features.find((f) => f.properties.id === '{rid}')?.properties)")
+            if props and props["raw"] and (offset is None or props["raw_offset"] == offset):
+                return props
+            page.wait_for_timeout(200)
+        return None
+
+    props = raw_listed()
+    check(bool(props) and props["raw"] == f"audio/{rid}.raw.mp3" and props["raw_offset"] == 0,
+          f"公開した録音には raw ができ、一覧に載る（{props and props['raw']}）")
+
+    # Edited と Original を切り替える。鳴らしている途中で替えると、原本での同じ場面から続ける
+    # 押す直前の位置と、替えた後に鳴り始めた位置を返す（同じ評価の中で読んでから押す）
+    def switch_to(label, want_raw):
+        before = pub.evaluate(f"""() => {{ const t = document.querySelector('#detail audio').currentTime;
+            [...document.querySelectorAll('#detail .versions button')].find((b) => b.textContent === '{label}').click();
+            return t; }}""")
+        pub.wait_for_function(
+            f"""(() => {{ const a = document.querySelector('#detail audio');
+                return a.getAttribute('src').includes('.raw.mp3') === {str(want_raw).lower()}
+                    && !a.paused && a.currentTime > 0.5; }})()""", timeout=15000)
+        return before, pub.evaluate("document.querySelector('#detail audio').currentTime")
+
+    def play_from(t):
+        pub.evaluate(f"""() => {{ const a = document.querySelector('#detail audio');
+            a.muted = true; a.currentTime = {t}; return a.play(); }}""")
+
     pub = ctx.new_page()
     watch(pub, "public")
     pub.goto(f"{BASE}/")
@@ -312,7 +342,24 @@ with sync_playwright() as p:
         })"""
     )
     check(abs(duration - 20) < 0.5, f"再生の前に長さが読める（{duration} 秒）")
+    versions = "[...document.querySelectorAll('#detail .versions button')].map((b) => [b.textContent, b.getAttribute('aria-pressed')])"
+    check(pub.evaluate(versions) == [["Edited", "true"], ["Original", "false"]],
+          "詳細に Edited と Original の切り替えがあり、最初は Edited")
     pub.screenshot(path=str(SHOTS / "public-detail.png"))
+    play_from(5)
+    before, t = switch_to("Original", True)
+    # 位置は #t= に小数 2 桁で渡すので、0.02 秒までの丸めは許す
+    check(before - 0.02 <= t < before + 0.8 and pub.evaluate(versions) == [["Edited", "false"], ["Original", "true"]],
+          f"鳴らしている途中で Original に替えると、同じ場面から鳴り続ける（{before:.2f} → {t:.2f} 秒）")
+    # 読み込みの間（位置が 0 に戻っている間）にまた替えても、0 秒からにはならない
+    pub.evaluate("""() => { const b = [...document.querySelectorAll('#detail .versions button')];
+        b[0].click(); b[1].click(); }""")
+    pub.wait_for_function("(() => { const a = document.querySelector('#detail audio'); "
+                          "return a.getAttribute('src').includes('.raw.mp3') && !a.paused && a.currentTime > 0.5; })()",
+                          timeout=15000)
+    quick = pub.evaluate("document.querySelector('#detail audio').currentTime")
+    check(t - 0.02 <= quick < t + 2, f"読み込みの間に続けて替えても、同じ場面から鳴る（{t:.2f} → {quick:.2f} 秒）")
+    pub.evaluate("document.querySelector('#detail audio').pause()")
     pub.get_by_role("button", name="← 一覧へ").click()
     check(pub.is_visible("#panel-list"), "一覧から開いた詳細を閉じると一覧に戻る")
     pub.click(".card")
@@ -476,6 +523,18 @@ with sync_playwright() as p:
     page.wait_for_function(
         "document.querySelector('#published-list .item .mastering')?.textContent.includes('頭 1.00 秒')", timeout=30000)
     check(True, "上書きを保存すると、一覧の記録にも切った長さが出る")
+    # 頭を 1 秒切った MP3 は、raw より 1 秒遅れて始まる。切り替えるとその分ずらす
+    check(bool(raw_listed(1)), "頭を切ると、Original とのずれ（1 秒）が一覧に載る")
+    pub.goto(f"{BASE}/#{rid}")
+    pub.wait_for_selector("#detail:not([hidden]) .versions")
+    play_from(3)
+    before, t = switch_to("Original", True)
+    check(before + 0.98 <= t < before + 1.8,
+          f"頭を 1 秒切った MP3 から Original に替えると、1 秒先の場面から鳴る（{before:.2f} → {t:.2f} 秒）")
+    before, back = switch_to("Edited", False)
+    check(before - 1.02 <= back < before - 0.2,
+          f"Edited に戻すと、1 秒手前にずらして鳴る（Original {before:.2f} → {back:.2f} 秒）")
+    pub.evaluate("document.querySelector('#detail audio').pause()")
     page.fill("input[name=target_lufs]", "-24")
     page.press("input[name=target_lufs]", "Enter")
     page.wait_for_timeout(500)

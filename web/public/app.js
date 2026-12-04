@@ -15,12 +15,12 @@ const T = EN ? {
   all: 'All', clearTag: 'Clear the tag filter', list: 'List', listN: (n) => `List (${n})`,
   none: 'No recordings yet', count: (n) => `${n} recording${n === 1 ? '' : 's'}`,
   emptyHere: 'No recordings in this area', photo: 'Show this photo', toList: '← List', toMap: '← Map',
-  edit: 'Edit', failed: (m) => `Could not load (${m})`, sep: ', ',
+  edit: 'Edit', failed: (m) => `Could not load (${m})`, sep: ', ', versions: 'Which sound to play',
 } : {
   all: 'すべて', clearTag: 'タグの絞り込みを外す', list: '一覧', listN: (n) => `一覧（${n} 件）`,
   none: 'まだ録音がありません', count: (n) => `${n} 件の録音`,
   emptyHere: 'この範囲に録音はありません', photo: '写真を切り替える', toList: '← 一覧へ', toMap: '← 地図へ',
-  edit: '編集', failed: (m) => `読み込めませんでした（${m}）`, sep: '、',
+  edit: '編集', failed: (m) => `読み込めませんでした（${m}）`, sep: '、', versions: 'どちらの音を聴くか',
 };
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
   'October', 'November', 'December'];
@@ -330,6 +330,32 @@ function gallery(photos) {
   return el('figure', { class: 'gallery' }, main, thumbs);
 }
 
+// Edited（手を入れた MP3）と Original（録ったままの MP3。ファイルとデータでは raw）を切り替える。
+// raw がまだ無ければ出さない。鳴らしている途中で替えると、同じ場面から続ける
+// （手を入れた MP3 は、原本の頭を rawOffset 秒切ってある）。
+// 位置は src の #t= で渡す（読み込みを待ってから位置を入れて鳴らすと、iPhone では押した扱いにならず鳴らない）。
+// 読み込みの間は位置が 0 に戻っているので、その間にまた押されたら、最後に頼んだ位置から替える
+function versions(r, audio) {
+  if (!r.raw) return null;
+  let raw = false;
+  let asked = 0; // 最後に頼んだ位置（その src の読み込みが済むまで使う）
+  const buttons = [false, true].map((isRaw) => el('button', {
+    type: 'button', 'aria-pressed': String(!isRaw), onclick: () => choose(isRaw),
+  }, isRaw ? 'Original' : 'Edited'));
+  function choose(toRaw) {
+    if (toRaw === raw) return;
+    const t = audio.readyState >= HTMLMediaElement.HAVE_METADATA ? audio.currentTime : asked;
+    const playing = !audio.paused;
+    raw = toRaw;
+    buttons.forEach((b, i) => b.setAttribute('aria-pressed', String((i === 1) === raw)));
+    const off = r.rawOffset || 0;
+    asked = t > 0 ? (raw ? t + off : Math.max(0, t - off)) : 0;
+    audio.src = (raw ? r.raw : r.audio) + (asked > 0 ? `#t=${asked.toFixed(2)}` : '');
+    if (playing) audio.play().catch(() => {});
+  }
+  return el('div', { class: 'versions', role: 'group', 'aria-label': T.versions }, buttons);
+}
+
 function renderDetail(r) {
   const rows = [];
   // 共通の項目、続いて付いている分類の項目
@@ -363,6 +389,7 @@ function renderDetail(r) {
       el('span', { class: 'dot', style: `--c:${sourceOf(k).color}` }), nameOf(sourceOf(k)))])),
     el('p', { class: 'meta' }, fmtDate(r.date),
       place ? [' · ', place] : '', r.duration ? ` · ${fmtDuration(r.duration)}` : ''),
+    versions(r, audio),
     audio,
     rows.length ? el('dl', { class: 'fields' }, rows) : null,
     note ? el('p', { class: 'note' }, note) : null,
@@ -430,6 +457,8 @@ async function load() {
   all = data.features.map((f) => ({
     ...f.properties, lon: f.geometry.coordinates[0], lat: f.geometry.coordinates[1],
     audio: at(f.properties.audio),
+    raw: f.properties.raw ? at(f.properties.raw) : null,
+    rawOffset: f.properties.raw_offset || 0,
     photos: f.properties.photos.map((p) => ({ ...p, src: at(p.src), thumb: at(p.thumb) })),
   }));
   byId = new Map(all.map((r) => [r.id, r]));

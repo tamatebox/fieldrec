@@ -3,6 +3,7 @@
 //! 公開ページは静的ファイルだけで動く。サーバーは録音を足したり直したりしたときに
 //! data/recordings.json を書き直すだけで、見る人の数に応じた処理はしない。
 //! 英語のページ（en/index.html）は同じ app.js・style.css・data を読み、言葉だけを替える。
+//! MP3 は録音ごとに 2 つ：マスタリングした audio/<id>.mp3 と、録ったままの audio/<id>.raw.mp3。
 
 use std::path::Path;
 use std::process::Command;
@@ -24,6 +25,11 @@ const PUBLIC_ASSETS: &[(&str, &str)] = &[
 
 pub fn audio_rel(id: &str) -> String {
     format!("audio/{id}.mp3")
+}
+
+/// 公開ページの「Original」（録ったままの音）。原本を MP3 にしただけのもの（mastering::render_raw）
+pub fn raw_rel(id: &str) -> String {
+    format!("audio/{id}.raw.mp3")
 }
 
 pub fn photo_rel(id: &str, position: i64, small: bool) -> String {
@@ -50,7 +56,11 @@ pub fn sync_static(public_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn feature(rec: &Recording, pics: &[Photo]) -> Value {
+/// raw は録ったままの MP3 が公開ディレクトリにあるか（作り終える前や、作れなかったときは無い）。
+pub fn feature(rec: &Recording, pics: &[Photo], raw: bool) -> Value {
+    // 公開中の MP3 は、原本の頭をこれだけ切ってある（仕上げ版から作ったときは 0）。
+    // raw と切り替えたとき、同じ場面から続けて鳴らすのに使う
+    let raw_offset = rec.mastering["plan"]["trim_start"].as_f64().unwrap_or(0.0);
     json!({
         "type": "Feature",
         "geometry": { "type": "Point", "coordinates": [rec.lon, rec.lat] },
@@ -67,6 +77,8 @@ pub fn feature(rec: &Recording, pics: &[Photo]) -> Value {
             "date": rec.recorded_on,
             "duration": (rec.duration.unwrap_or(0.0) * 10.0).round() / 10.0,
             "audio": audio_rel(&rec.id),
+            "raw": raw.then(|| raw_rel(&rec.id)),
+            "raw_offset": raw_offset,
             "photos": pics.iter().map(|p| json!({
                 "src": photo_rel(&rec.id, p.position, false),
                 "thumb": photo_rel(&rec.id, p.position, true),
@@ -85,7 +97,8 @@ pub fn write_index(settings: &Settings) -> Result<usize, String> {
     let mut features = Vec::with_capacity(recs.len());
     for r in &recs {
         let pics = db::photos(&conn, &r.id).map_err(|e| e.to_string())?;
-        features.push(feature(r, &pics));
+        let raw = settings.public_dir.join(raw_rel(&r.id)).is_file();
+        features.push(feature(r, &pics, raw));
     }
     let data = settings.public_dir.join("data");
     let index = json!({ "type": "FeatureCollection", "features": features });
@@ -96,7 +109,7 @@ pub fn write_index(settings: &Settings) -> Result<usize, String> {
 }
 
 pub fn remove_public_files(settings: &Settings, id: &str, positions: &[i64]) {
-    let mut rels = vec![audio_rel(id)];
+    let mut rels = vec![audio_rel(id), raw_rel(id)];
     for &p in positions {
         rels.push(photo_rel(id, p, false));
         rels.push(photo_rel(id, p, true));

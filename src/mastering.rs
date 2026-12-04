@@ -306,20 +306,15 @@ pub fn render(
     }))
 }
 
-/// 仕上げ版 src から、音に手を入れずに MP3 を dst に作り、測る。受領書（JSON）を返す。
-/// file は仕上げ版のファイル名（受領書に残す）。
-pub fn render_master(
-    src: &Path,
-    dst: &Path,
-    file: &str,
-    pr: &Probe,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Value, String> {
+/// 音に手を入れずに MP3 を dst に作る（gain_db が 0 でなければ、その分だけ下げる）。
+/// サンプルレートは output_sample_rate に、3 チャンネル以上はステレオにする。
+/// 元が MP3 で、そのまま出せる形なら写すだけ。写したら true を返す。
+fn plain_mp3(src: &Path, dst: &Path, pr: &Probe, gain_db: f64) -> Result<bool, String> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let sr = output_sample_rate(pr);
-    let copy = pr.mp3 && pr.sample_rate == sr && pr.channels <= 2;
+    let copy = pr.mp3 && pr.sample_rate == sr && pr.channels <= 2 && gain_db == 0.0;
     let mut cmd = low_priority("ffmpeg");
     // -map 0:a:0 で音声だけにする（無いと、MP3 に埋め込まれたジャケットの絵まで公開の MP3 に入る）
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i"]).arg(src).args([
@@ -338,6 +333,9 @@ pub fn render_master(
         if pr.channels > 2 {
             chain.push("aformat=channel_layouts=stereo".to_string());
         }
+        if gain_db != 0.0 {
+            chain.push(format!("volume={gain_db:.2}dB"));
+        }
         chain.push(format!("aresample={sr}:resampler=soxr"));
         cmd.args([
             "-af",
@@ -352,6 +350,20 @@ pub fn render_master(
     }
     cmd.args(["-f", "mp3"]).arg(dst);
     run(cmd, "MP3 の作成")?;
+    Ok(copy)
+}
+
+/// 仕上げ版 src から、音に手を入れずに MP3 を dst に作り、測る。受領書（JSON）を返す。
+/// file は仕上げ版のファイル名（受領書に残す）。
+pub fn render_master(
+    src: &Path,
+    dst: &Path,
+    file: &str,
+    pr: &Probe,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, String> {
+    let copy = plain_mp3(src, dst, pr, 0.0)?;
+    let sr = output_sample_rate(pr);
     if cancelled() {
         return Err(CANCELLED.into());
     }
@@ -375,6 +387,46 @@ pub fn render_master(
     }))
 }
 
+/// 原本のサンプルのピーク（dBFS）。無音なら None。
+/// 整数の原本（WAV など）は 0 を超えない。デコードすると小数になる 32bit float や AAC などは超えることがある。
+/// 小数（dbl）にしてから測る（16bit のまま測ると、-32768 を 0 dBFS をわずかに超える値として読む）。
+fn sample_peak(path: &Path) -> Result<Option<f64>, String> {
+    let mut cmd = low_priority("ffmpeg");
+    cmd.args(["-hide_banner", "-nostdin", "-nostats", "-i"]).arg(path).args([
+        "-map",
+        "0:a:0",
+        "-af",
+        "aformat=sample_fmts=dbl,astats=measure_perchannel=none:measure_overall=Peak_level",
+        "-f",
+        "null",
+        "-",
+    ]);
+    let out = run(cmd, "ピークの測定")?;
+    Ok(last_number(&String::from_utf8_lossy(&out.stderr), "Peak level dB:"))
+}
+
+/// 録ったままの音で下げる量（dB）。0 dBFS を超える所が無ければ 0。
+/// 超えていれば（32bit float や AAC などの原本）MP3 では割れるので、ピークが PEAK_MAX_DBTP になるまで下げる。
+pub fn raw_gain(sample_peak: Option<f64>) -> f64 {
+    match sample_peak {
+        Some(p) if p > 0.0 => round2(PEAK_MAX_DBTP - p),
+        _ => 0.0,
+    }
+}
+
+/// 原本 src から、公開ページの「Original」（録ったままの音）の MP3 を dst に作る。
+/// 頭と終わりも切らず、音量も変えない（0 dBFS を超えて割れる原本だけは raw_gain の分だけ下げる）。
+/// 下げた量（dB、下げなければ 0）を返す。
+pub fn render_raw(src: &Path, dst: &Path, pr: &Probe, cancelled: &dyn Fn() -> bool) -> Result<f64, String> {
+    // MP3 の原本は、デコードの仕方で 0 dBFS をわずかに超えることがあるが、元のまま出す（たいていは写すだけなので）
+    let gain = if pr.mp3 { 0.0 } else { raw_gain(sample_peak(src)?) };
+    if cancelled() {
+        return Err(CANCELLED.into());
+    }
+    plain_mp3(src, dst, pr, gain)?;
+    Ok(gain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +437,15 @@ mod tests {
 
     fn keep(ov: Overrides) -> Plan {
         plan::decide(profiles::get(KEEP).unwrap(), 60.0, &ov).unwrap()
+    }
+
+    #[test]
+    fn raw_is_lowered_only_where_it_would_clip() {
+        assert_eq!(raw_gain(None), 0.0);
+        assert_eq!(raw_gain(Some(-3.0)), 0.0);
+        assert_eq!(raw_gain(Some(0.0)), 0.0);
+        // 32bit float で +6 dBFS まであるものは、ピークが -1.0 になるまで下げる
+        assert_eq!(raw_gain(Some(6.0)), -7.0);
     }
 
     #[test]
