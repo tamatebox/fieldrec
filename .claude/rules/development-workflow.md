@@ -94,6 +94,7 @@ the `/admin/preview/`, `/admin/originals/` paths (`src/web.rs` ↔ `web/admin/ad
 fields of `admin_view`, `CreateInput`, `PhotosInput`, `MetaInput`, `PlanInput` and `plan::Overrides`, and the
 mastering receipt written by `mastering::render`, `render_master` and `worker.rs` (↔ `admin.js`),
 of `publish::feature` and `sources::definitions` (↔ `web/public/app.js` and `admin.js`), the public
-file paths (`publish::audio_rel`, `photo_rel`), and the `FIELDREC_*`
+file paths (`publish::audio_rel`, `raw_rel`, `photo_rel`), the public page's way into the admin (the
+`fieldrec-admin` localStorage key and `/admin/?edit=<ID>`, `app.js` ↔ `admin.js`), and the `FIELDREC_*`
 variables (`src/config.rs` ↔ README.md, `Dockerfile`, `compose.example.yaml`, `.env.example`,
 `scripts/ui-check.sh`).
