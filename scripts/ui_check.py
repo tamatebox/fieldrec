@@ -165,6 +165,8 @@ with sync_playwright() as p:
     check('"title": "夜明けの森"' in asked_text and '"species": "オオルリ"' in asked_text and '"note": "寺の上の森。' in asked_text
           and "Wildlife, Elements" in asked_text and "Setting: Forest" in asked_text and "dawn" not in asked_text,
           "英訳を頼む文に、訳す日本語の JSON と分類・選択肢の英語の名前が入る（タグは入らない）")
+    check("JSON だけを ```json のコードブロックに入れて返す" in asked_text,
+          "英訳を頼む文で、答えを ```json のコードブロックで返すよう頼む")
     page.fill("#en-paste", "英訳です")
     check("JSON が見つかりません" in page.inner_text("#en-result"), "JSON でないものを貼ると、そう出る")
     page.fill("#en-paste", 'Here it is:\n```json\n{"title": "Dawn in the forest", "place": "Doi Suthep, Chiang Mai",'

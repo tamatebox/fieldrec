@@ -251,8 +251,8 @@ function enResult(text, isError = false) {
   p.classList.toggle('error', isError);
 }
 
-// 英訳を頼む文：訳す日本語を JSON で渡し、同じキーの JSON で返してもらう。分類と選んだ選択肢の
-// 英語の名前を、訳の手がかりに添える
+// 英訳を頼む文：訳す日本語を JSON で渡し、同じキーの JSON を ```json のコードブロックで返してもらう
+// （チャットのコピーのボタンでそのまま取れる）。分類と選んだ選択肢の英語の名前を、訳の手がかりに添える
 function enRequest() {
   const items = englishItems(formRecord()).filter(([, , ja]) => ja);
   if (!items.length) throw new Error('訳す日本語がありません（タイトルなどを先に入れてください）');
@@ -266,7 +266,7 @@ function enRequest() {
     '',
     '- 元の文に無いことは足さない。長さと調子は元に合わせる',
     '- 地名・生きもの・行事・団体などの名前は、英語で通っている名前があればそれを使い、無ければローマ字で書く',
-    '- 答えは、同じキーのまま値を英語にした JSON だけにする（説明は付けない）',
+    '- 答えは、同じキーのまま値を英語にした JSON だけを ```json のコードブロックに入れて返す（説明は付けない）',
     '',
     `録音の分類と様子：${context.join(' / ')}`,
     'キーの意味：',
