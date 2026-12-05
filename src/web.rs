@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -93,11 +93,17 @@ async fn admin_auth(State(st): State<AppState>, req: Request, next: Next) -> Res
     if st.settings.dev_no_auth {
         return next.run(req).await;
     }
+    match check_access(&st, req.headers()).await {
+        Ok(()) => next.run(req).await,
+        // 断るときは本体（アップロードの分割など）を読まないので、接続を閉じると知らせる
+        Err(e) => closing(e.into_response()),
+    }
+}
+
+async fn check_access(st: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     let Some(verifier) = st.verifier.clone() else {
-        return ApiError(StatusCode::SERVICE_UNAVAILABLE, "管理画面の認証が設定されていません".into())
-            .into_response();
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "管理画面の認証が設定されていません".into()));
     };
-    let headers = req.headers();
     let token = headers
         .get(auth::HEADER)
         .and_then(|v| v.to_str().ok())
@@ -109,16 +115,24 @@ async fn admin_auth(State(st): State<AppState>, req: Request, next: Next) -> Res
         })
         .map(String::from);
     let Some(token) = token else {
-        return ApiError(StatusCode::UNAUTHORIZED, "ログインが必要です".into()).into_response();
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "ログインが必要です".into()));
     };
     match tokio::task::spawn_blocking(move || verifier.verify(&token)).await {
-        Ok(Ok(_user)) => next.run(req).await,
+        Ok(Ok(_user)) => Ok(()),
         Ok(Err(e)) => {
             eprintln!("Access の JWT が正しくない: {e}");
-            ApiError(StatusCode::FORBIDDEN, "ログインが必要です".into()).into_response()
+            Err(ApiError(StatusCode::FORBIDDEN, "ログインが必要です".into()))
         }
-        Err(e) => internal(e).into_response(),
+        Err(e) => Err(internal(e)),
     }
+}
+
+/// 応答に `Connection: close` を付ける。本体を読み終えずに返す応答に使う。読み残しがまだ届いて
+/// いなければ、hyper は応答を送った後でこの接続を閉じる。閉じると知らせないと、相手（cloudflared や
+/// 手元から直につないだクライアント）が同じ接続に次の要求を送り、その要求が切れる
+fn closing(mut res: Response) -> Response {
+    res.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    res
 }
 
 // --- 管理画面の HTML ---
@@ -151,7 +165,13 @@ async fn upload_chunk(
     UrlPath(uid): UrlPath<String>,
     Query(q): Query<OffsetQuery>,
     body: Body,
-) -> ApiResult<Response> {
+) -> Response {
+    let res = receive_chunk(st, uid, q, body).await.into_response();
+    // 失敗のときは本体を読み終えずに返すことがある（offset が合わない 409 など）ので、いつも接続を閉じる
+    if res.status().is_success() { res } else { closing(res) }
+}
+
+async fn receive_chunk(st: AppState, uid: String, q: OffsetQuery, body: Body) -> ApiResult<Response> {
     if !records::is_upload_id(&uid) {
         return Err(bad("アップロード ID が正しくありません"));
     }

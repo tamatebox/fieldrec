@@ -74,6 +74,11 @@ fn ffmpeg(args: &[&str]) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// 応答の Connection ヘッダー。本体を読まずに返す応答は "close"（読み残しがあるとサーバーが接続を閉じるので）
+fn connection(res: &ureq::http::Response<ureq::Body>) -> Option<String> {
+    res.headers().get("connection").map(|v| v.to_str().unwrap().to_string())
+}
+
 struct Client {
     base: String,
     agent: ureq::Agent,
@@ -116,8 +121,11 @@ impl Client {
         let data = std::fs::read(path).unwrap();
         let half = data.len() / 2;
         assert_eq!(self.put(uid, 0, &data[..half]), (200, json!({"size": half})));
-        let (status, body) = self.put(uid, 0, b"x");
-        assert_eq!(status, 409);
+        // 409 は接続を閉じると知らせる。知らせないと、この Client は閉じられた接続に次の要求を送って切れる
+        let url = self.url(&format!("/admin/api/uploads/{uid}?offset=0"));
+        let mut res = self.agent.put(&url).send(&b"x"[..]).unwrap();
+        assert_eq!((res.status().as_u16(), connection(&res).as_deref()), (409, Some("close")));
+        let body: Value = serde_json::from_str(&res.body_mut().read_to_string().unwrap()).unwrap();
         assert_eq!(body["size"], half);
         let (_, body) = self.json("GET", &format!("/admin/api/uploads/{uid}"), None);
         assert_eq!(body["size"], half);
@@ -159,6 +167,11 @@ fn wait_props(public: &Path, id: &str, what: &str, ok: impl Fn(&Value) -> bool) 
         assert!(start.elapsed() < Duration::from_secs(90), "時間切れ（{what}）: {id}");
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// 公開の一覧に載るまで待つ。ready を見た直後に一覧を読むと、まだ載っていないことがある
+fn wait_published(public: &Path, id: &str) {
+    wait_props(public, id, "公開", |_| true);
 }
 
 /// 録ったままの MP3（raw）ができて公開の一覧に載るまで待つ。raw はマスタリングを終えて公開した後に作る。
@@ -243,6 +256,7 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(rec["preview_audio"], format!("preview/audio/{id}.mp3?v=0"));
 
     // 公開の一覧と MP3。「残す」は -20 LUFS 前後、真のピークは -1.0 dBTP 以下
+    wait_published(&public, &id);
     let index = read_index(&public);
     let f = &index["features"][0];
     assert_eq!(f["properties"]["id"], id.as_str());
@@ -415,6 +429,7 @@ fn audio_and_photos_in_either_order() {
     let rec = c.wait_status(&a, "ready");
     assert_eq!(rec["original"], format!("originals/{a}/audio.wav"));
     assert_eq!(std::fs::read(originals.join(&a).join("audio.wav")).unwrap(), std::fs::read(&wav).unwrap());
+    wait_published(&public, &a);
     let f = &read_index(&public)["features"][0];
     assert_eq!((&f["properties"]["id"], &f["geometry"]["coordinates"]), (&json!(a), &json!([98.9, 18.8])));
     assert_eq!(f["properties"]["photos"].as_array().unwrap().len(), 1);
@@ -921,11 +936,11 @@ fn admin_requires_a_valid_access_token() {
     assert_eq!(c.json("GET", "/admin/api/definitions", None).0, 503);
     assert_eq!(c.json("GET", "/admin/preview/data/recordings.json", None).0, 503);
     assert_eq!(c.json("GET", "/admin/originals/20261215-aaaaaa/audio.wav", None).0, 503);
+    // 本体を読まずに断るので、接続を閉じると知らせる（知らせないと、次の要求が閉じられた接続に乗って切れる）
     for rest in ["audio", "photos"] {
-        assert_eq!(
-            c.json("POST", &format!("/admin/api/recordings/20261215-aaaaaa/{rest}"), Some(json!({}))).0,
-            503
-        );
+        let url = c.url(&format!("/admin/api/recordings/20261215-aaaaaa/{rest}"));
+        let res = c.agent.post(&url).send_json(json!({})).unwrap();
+        assert_eq!((res.status().as_u16(), connection(&res).as_deref()), (503, Some("close")));
     }
     // 見張り用の /healthz だけは認証なしで答える
     assert_eq!(c.json("GET", "/healthz", None).0, 200);
@@ -949,13 +964,17 @@ fn admin_requires_a_valid_access_token() {
         let claims = json!({"aud": [aud], "iss": issuer, "exp": exp, "email": "me@example.com"});
         encode(&h, &claims, &key).unwrap()
     };
+    // 状態と Connection ヘッダー。断る応答だけが接続を閉じる
     let get = |name: &str, value: &str| {
-        c.agent.get(c.url("/admin/api/definitions")).header(name, value).call().unwrap().status().as_u16()
+        let res = c.agent.get(c.url("/admin/api/definitions")).header(name, value).call().unwrap();
+        (res.status().as_u16(), connection(&res))
     };
-    assert_eq!(c.json("GET", "/admin/api/definitions", None).0, 401);
+    let close = Some("close".to_string());
+    let res = c.agent.get(c.url("/admin/api/definitions")).call().unwrap();
+    assert_eq!((res.status().as_u16(), connection(&res)), (401, close.clone()));
     assert_eq!(c.json("GET", "/admin/originals/20261215-aaaaaa/audio.wav", None).0, 401);
-    assert_eq!(get("cf-access-jwt-assertion", &token("aud-1")), 200);
-    assert_eq!(get("cookie", &format!("a=b; CF_Authorization={}", token("aud-1"))), 200);
-    assert_eq!(get("cf-access-jwt-assertion", &token("other-app")), 403);
-    assert_eq!(get("cf-access-jwt-assertion", "garbage"), 403);
+    assert_eq!(get("cf-access-jwt-assertion", &token("aud-1")), (200, None));
+    assert_eq!(get("cookie", &format!("a=b; CF_Authorization={}", token("aud-1"))), (200, None));
+    assert_eq!(get("cf-access-jwt-assertion", &token("other-app")), (403, close.clone()));
+    assert_eq!(get("cf-access-jwt-assertion", "garbage"), (403, close));
 }
