@@ -147,6 +147,7 @@
 - Original で音量を下げるのは、0 dBFS を超える 32bit float の原本だけ。AAC の原本もデコードで 0 dBFS をわずかに超えるが（実録音の iPhone の .m4a で +0.66 dB、1 回の長さはいちばん長くて 0.33 ms）、元のファイルを鳴らしても同じはみ出しで、MP3 の原本も下げていないので、下げない（2026-12-05）
 - 頭と終わりの操作音は、自動では切らず、切る候補を欄に入れておくだけにする。「操作音とは言い切れない」候補も入れる。実録音で、言い切れない候補（端から 3〜5 秒にも山がある）を聴くと触った音だったものがあり、入れなければ見落としていた。聴いても分からないときは欄を空にして保存し、切らない（2026-12-04）
 - 実行のイメージを Alpine 3.25 に上げる（ffmpeg 8.1.4 → 9.1。LAME と soxr は同じ版）。3.24 の community（ffmpeg がある）の直しが 2026-11-01 で終わったため。amd64 では、比べた実録音のデコードした音がすべて 1 ビットも変わらなかった（arm64 では AAC の原本だけ、MP3 にしたときの誤差より 20 dB 小さい差。下の「更新」。2026-12-05）
+- 公開のイメージは amd64 だけ作る。arm64 は GitHub Actions の QEMU の上で Rust をビルドするので遅く、運用では使わない。手元の Mac では arm64 のイメージを作って確かめられる（2026-12-05）
 
 ## まだ決めていないこと
 
@@ -184,7 +185,7 @@ ffmpeg と ffprobe が要る。データは `./data` に入る。
 
 ## サーバーで動かす
 
-- イメージ：`Dockerfile`（alpine に静的リンクのバイナリと ffmpeg、122MB 前後）。`v*` のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が amd64 と arm64 のイメージを `ghcr.io/tamatebox/fieldrec` に上げる。毎週の作り直しは下の「更新」
+- イメージ：`Dockerfile`（alpine に静的リンクのバイナリと ffmpeg、122MB 前後）。`v*` のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が amd64 のイメージを `ghcr.io/tamatebox/fieldrec` に上げる（arm64 は作らない。手元の Mac で `docker build` すると arm64 のイメージができる）。毎週の作り直しは下の「更新」
 - compose：`compose.example.yaml` を元にする。cloudflared を横に置く。値は `.env`（`.env.example`）
 - 置き場所：DB は速いディスク、原本と公開ファイルは大きなディスクでよい。アップロード途中のファイルは原本と同じファイルシステムに置く（移動が一瞬）
 - 入口：1 つのホスト名を Cloudflare Tunnel で `http://fieldrec:8080` へ向け、Access は `/admin` と `/admin/*` だけにかける。Access を抜ける道があっても、アプリが `/admin` の全部で Access の JWT を確かめる
@@ -199,7 +200,7 @@ ffmpeg と ffprobe が要る。データは `./data` に入る。
 - 入れる：サーバーの側で週に 1 回 `latest` を pull して作り直す（`/healthz` を見て、だめなら前のイメージに戻す）。横の cloudflared も同じ
 - Alpine の版は Dockerfile で固定している（今は 3.25）。ffmpeg は Alpine の community にあり、community の直しは版ごとに決まった日に終わる（3.24 は 2026-11-01、3.25 は 2027-05-01。`https://alpinelinux.org/releases.json` の `eol_date`）。次の版は 6 月と 12 月の初めごろに出るので、前の版の直しが終わってから 1 か月ほど直しの無い間がある。新しい版が出たら早めに上げる。上げると ffmpeg の版も変わり、マスタリングの音が変わりうる。CI は Ubuntu の ffmpeg で試すので、Alpine の ffmpeg は通っていない。手元でイメージを作り、e2e を通し、実録音の MP3 を前の版と比べ、違いが出たら聴き比べてから入れる
   - e2e：`docker run --rm -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/tmp/target -w /src alpine:<新しい版> sh -c 'apk add -q rust cargo build-base ffmpeg openssl && cargo test --locked'`（リポジトリは読み取りだけでマウントし、target はコンテナの中に置く）
-  - 比べ方：前後の版のイメージに同じ実録音を通し、公開の MP3（Edited と Original）をデコードして比べる。運用するサーバーと同じ CPU の種類でも比べる（イメージは amd64 と arm64 を作る。Mac では `--platform linux/amd64` で amd64 のイメージを作って動かせ、AVX2 まで使える。時間は arm64 の 10 倍ほどかかる）
+  - 比べ方：前後の版のイメージに同じ実録音を通し、公開の MP3（Edited と Original）をデコードして比べる。公開するイメージと同じ amd64 で比べる（Mac では `--platform linux/amd64` で作って動かせ、AVX2 まで使える。時間は arm64 の 10 倍ほどかかる）
   - 3.24 → 3.25（2026-12-05）：整数の WAV（16bit・24bit、16〜48kHz、モノラル・ステレオ・4ch）、32bit float の WAV（0 dBFS を超えるものを含む）、AAC と MP3 の原本、手で切ったものを、3 つの型で比べた。amd64 では全部、デコードした音が 1 ビットも変わらなかった。arm64 では AAC（iPhone の m4a）の原本だけ、デコードの丸め（いちばん大きくて -138 dBFS）で LAME の選び方が変わり、MP3 に RMS -77 dB ほどの差が出た（MP3 にしたときの誤差そのものより 20 dB 小さい）。ほかは 1 ビットも同じ
 - 公開のリポジトリで 60 日のあいだ動きが無いと、GitHub は定期の実行（毎週の作り直しと `cargo audit`）を止める。止まったら Actions の画面から戻す
 - 地図の MapLibre は unpkg から読み、版を固定して integrity（SHA-384）で中身を確かめる。unpkg のファイルが書き換えられても、ブラウザは動かさない。版を上げるときは、3 つの HTML（`web/admin/index.html`、`web/public/index.html`、`web/public/en/index.html`）の版と integrity をそろえて直す（そろっていないと `cargo test` が落ちる）。値は `curl -s <URL> | openssl dgst -sha384 -binary | openssl base64 -A`
