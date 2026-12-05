@@ -1,5 +1,5 @@
 # 1 つのバイナリ（musl で静的リンク）と ffmpeg だけの小さなイメージ
-FROM rust:1.99-alpine AS build
+FROM rust:1.100-alpine AS build
 RUN apk add --no-cache musl-dev gcc
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
