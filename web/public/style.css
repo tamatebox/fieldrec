@@ -110,4 +110,18 @@ button { font: inherit; color: inherit; cursor: pointer; }
   .panel-open #map { bottom: calc(46vh - 14px); }
   .maplibregl-ctrl-bottom-left .maplibregl-ctrl-group { display: none; } /* 指で拡大できる */
   .gallery .photo { max-height: 32vh; }
+  /* 詳細は、タイトルと再生を写真より先に出す（写真の枚数・画面の高さ・タイトルの長さによらず、
+     開いたときに再生ボタンが見える）。写真と、その後ろの項目・メモ・タグは順に続ける */
+  #detail > .gallery { order: 1; }
+  #detail > .fields, #detail > .note, #detail > .tags { order: 2; }
+  /* 地図はシートの角の下まで伸びているので、出典をその分上げてシートにかぶらないように */
+  .panel-open .maplibregl-ctrl-bottom-left { bottom: 14px; }
+  /* 分類のボタンは 1 段に並べ、入りきらなければ横に送る（2 段になって地図にかぶらないように）。
+     余白は影が切れないため */
+  #filters {
+    flex: 1 1 100%; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    padding: 4px; margin: -4px;
+  }
+  #filters::-webkit-scrollbar { display: none; }
+  .filter { flex: none; padding: 5px 10px; font-size: 13px; gap: 5px; }
 }

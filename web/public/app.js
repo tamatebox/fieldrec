@@ -26,6 +26,8 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
   'October', 'November', 'December'];
 
 const $ = (sel, root = document) => root.querySelector(sel);
+// 一覧と詳細を下のシートに出す幅（style.css の @media (max-width: 720px) と同じ）
+const NARROW = matchMedia('(max-width: 720px)');
 
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
@@ -417,6 +419,9 @@ function open(id, { fly }) {
   highlight();
   if (location.hash !== `#${id}`) history.replaceState(null, '', `#${id}`);
   if (fly && map) map.flyTo({ center: [r.lon, r.lat], zoom: Math.max(map.getZoom(), 9), essential: true });
+  // 狭い画面では詳細のシートが地図の下を覆うので、押した点がシートに隠れないよう地図の真ん中へ寄せる
+  // （広い画面では、押した点はそのまま見えているので動かさない）
+  else if (map && NARROW.matches) map.easeTo({ center: [r.lon, r.lat] });
   renderDetail(r);
 }
 

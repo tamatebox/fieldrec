@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>fieldrec 管理</title>
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
 <link rel="stylesheet" href="admin.css">
@@ -12,148 +12,226 @@
   <h1>fieldrec <small>管理</small></h1>
   <nav class="tabs">
     <a href="#/new" data-view="new">新しく足す</a>
-    <a href="#/pending" data-view="pending">未公開 <span class="count" id="count-pending"></span></a>
-    <a href="#/published" data-view="published">公開中 <span class="count" id="count-published"></span></a>
+    <a href="#/pending" data-view="pending">未公開<span class="count" id="count-pending"></span></a>
+    <a href="#/published" data-view="published">公開中<span class="count" id="count-published"></span></a>
   </nav>
 </header>
 <main>
-  <p id="message" role="status"></p>
-
   <section id="view-form" hidden>
   <form id="form" novalidate>
-    <a id="back" class="back" href="#/published" hidden>← 一覧へ</a>
-    <h2 id="form-title">録音を足す</h2>
-    <p id="waiting" class="hint waiting" hidden></p>
+    <a id="back" class="back" href="#/published" hidden>← 公開中へ</a>
 
-    <fieldset id="main-source" class="sources"></fieldset>
-    <fieldset id="other-sources" class="chips" hidden></fieldset>
-    <div id="fields"></div>
-
-    <label>タイトル <input name="title" maxlength="120" autocomplete="off"></label>
-    <div class="row">
-      <label>録音日 <input type="date" name="recorded_on"></label>
-      <label class="grow">場所の名前 <input name="place" maxlength="120" placeholder="例：Doi Suthep"></label>
+    <div id="new-head" class="new-head">
+      <h2>録音を足す</h2>
+      <p class="hint">ファイルを先に選ぶと、録音日と位置が入る</p>
     </div>
-
-    <div class="picker">
-      <p class="hint">位置：地図をクリックして印を置く（印はドラッグで動かせる）。写真に位置情報があれば、そこを入れる。後から足してもよい</p>
-      <div id="pick-map"></div>
-      <div class="row">
-        <label class="grow">緯度, 経度 <input name="coords" inputmode="decimal" autocomplete="off"
-          placeholder="地図で選ぶか、「35.0116, 135.7681」の形で貼る"></label>
-        <button type="button" id="photo-pos" hidden>写真の位置</button>
-        <button type="button" id="here">現在地</button>
+    <div id="record-head" class="record-head" hidden>
+      <div id="head-photo" class="head-photo"></div>
+      <div>
+        <h2 id="form-title"></h2>
+        <p id="head-tags" class="head-line"></p>
+        <p id="head-meta" class="head-line"></p>
       </div>
     </div>
-
-    <div class="tags-field">
-      <label for="tag-input">タグ</label>
-      <div id="tag-box" class="tag-box">
-        <input id="tag-input" autocomplete="off" placeholder="入れて Enter（前に使ったタグが候補に出る）"
-          role="combobox" aria-autocomplete="list" aria-controls="tag-suggest" aria-expanded="false">
-      </div>
-      <ul id="tag-suggest" class="suggest" role="listbox" hidden></ul>
+    <div id="edit-tabs" class="seg" role="tablist" aria-label="編集するもの" hidden>
+      <button type="button" role="tab" id="tab-info-button" data-tab="info" aria-controls="tab-info">情報</button>
+      <button type="button" role="tab" id="tab-sound-button" data-tab="sound" aria-controls="tab-sound">音</button>
     </div>
-    <label>メモ <textarea name="note" rows="3" maxlength="4000"></textarea></label>
 
-    <details id="english" class="english">
-      <summary>英語 <span id="en-state" class="en-state"></span></summary>
-      <div class="english-body">
-        <p class="hint">英語のページ（/en/）に出す文。空の欄は、英語のページでも日本語のまま出す。分類と選択肢は英語の名前があるので入れなくてよい。タグは訳さない</p>
-        <div class="row">
-          <button type="button" id="en-copy">英訳を頼む文をコピー</button>
-          <span class="hint">Claude などに貼り、返ってきた JSON を下に貼る</span>
+    <div id="tab-info" class="tab" role="tabpanel" aria-labelledby="tab-info-button">
+      <p id="waiting" class="notice" hidden></p>
+
+      <section id="files" class="group">
+        <h3 id="files-title">ファイル</h3>
+        <div class="files">
+          <label id="audio-field" class="drop">
+            <input type="file" name="audio" class="file" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff">
+            <strong>音声を選ぶ</strong>
+            <span id="audio-name" class="drop-sub"></span>
+          </label>
+          <label id="photo-field" class="drop">
+            <input type="file" name="photos" class="file" accept="image/*" multiple>
+            <strong id="photo-label">写真を選ぶ</strong>
+            <span class="drop-sub">合わせて 10 枚まで</span>
+          </label>
+          <div id="previews" class="previews"></div>
         </div>
-        <textarea id="en-prompt" rows="8" readonly hidden></textarea>
-        <label>英訳を貼る <textarea id="en-paste" rows="3" autocomplete="off"
-          placeholder="返ってきた JSON をここに貼ると、下の英語の欄に入る（保存するまでは使わない）"></textarea></label>
-        <p id="en-result" class="hint" role="status"></p>
-        <label>タイトル（英語） <input name="title_en" maxlength="360" autocomplete="off" lang="en"></label>
-        <label>場所の名前（英語） <input name="place_en" maxlength="360" autocomplete="off" lang="en"></label>
-        <label>メモ（英語） <textarea name="note_en" rows="3" maxlength="12000" lang="en"></textarea></label>
-        <div id="en-fields" class="en-fields"></div>
-      </div>
-    </details>
+        <p id="files-hint" class="hint">どちらか一方だけでも登録できる（もう一方は「編集」で足す）。音声と位置がそろうと、マスタリングして公開する</p>
+      </section>
 
-    <div id="files">
-      <p id="files-hint" class="hint">音声と写真は、どちらか一方だけでも登録できる（もう一方は「編集」で足す）。音声と位置がそろうと、マスタリングして公開する</p>
-      <label id="audio-field">音声ファイル（ファイル名の頭の日付を録音日に入れる） <input type="file" name="audio" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
-      <label>写真（合わせて 10 枚まで） <input type="file" name="photos" accept="image/*" multiple></label>
-      <div id="previews" class="previews"></div>
+      <section class="group">
+        <h3>何の音か</h3>
+        <fieldset id="main-source" class="sources"></fieldset>
+        <fieldset id="other-sources" class="chips" hidden></fieldset>
+        <div id="fields" class="fields"></div>
+      </section>
+
+      <section class="group">
+        <h3>いつ・どこ</h3>
+        <div class="row">
+          <label class="date">録音日 <input type="date" name="recorded_on"></label>
+          <label class="grow">場所の名前 <input name="place" maxlength="120" placeholder="例：Doi Suthep"></label>
+        </div>
+        <div class="picker">
+          <span class="label">位置</span>
+          <div id="pick-map"></div>
+          <p class="hint">地図を押して印を置く（印は動かせる）。写真に位置情報があれば、そこを入れる。後から足してもよい</p>
+          <div class="row">
+            <label class="grow">緯度, 経度 <input name="coords" inputmode="decimal" autocomplete="off"
+              placeholder="例：35.0116, 135.7681"></label>
+            <button type="button" id="photo-pos" hidden>写真の位置</button>
+            <button type="button" id="here">現在地</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="group">
+        <h3>説明</h3>
+        <label>タイトル <input name="title" maxlength="120" autocomplete="off"></label>
+        <div class="tags-field">
+          <label for="tag-input">タグ</label>
+          <div id="tag-box" class="tag-box">
+            <input id="tag-input" autocomplete="off" placeholder="入れて Enter（前に使ったタグが候補に出る）"
+              role="combobox" aria-autocomplete="list" aria-controls="tag-suggest" aria-expanded="false">
+          </div>
+          <ul id="tag-suggest" class="suggest" role="listbox" hidden></ul>
+        </div>
+        <label>メモ <textarea name="note" rows="3" maxlength="4000"></textarea></label>
+
+        <details id="english" class="more">
+          <summary>英語 <span id="en-state" class="en-state"></span></summary>
+          <div class="more-body">
+            <p class="hint">英語のページ（/en/）に出す文。空の欄は、英語のページでも日本語のまま出す。分類と選択肢は英語の名前があるので入れなくてよい。タグは訳さない</p>
+            <div class="row">
+              <button type="button" id="en-copy">英訳を頼む文をコピー</button>
+              <span class="hint">Claude などに貼り、返ってきた JSON を下に貼る</span>
+            </div>
+            <textarea id="en-prompt" rows="8" readonly hidden></textarea>
+            <label>英訳を貼る <textarea id="en-paste" rows="3" autocomplete="off"
+              placeholder="返ってきた JSON をここに貼ると、下の英語の欄に入る（保存するまでは使わない）"></textarea></label>
+            <p id="en-result" class="hint" role="status"></p>
+            <label>タイトル（英語） <input name="title_en" maxlength="360" autocomplete="off" lang="en"></label>
+            <label>場所の名前（英語） <input name="place_en" maxlength="360" autocomplete="off" lang="en"></label>
+            <label>メモ（英語） <textarea name="note_en" rows="3" maxlength="12000" lang="en"></textarea></label>
+            <div id="en-fields" class="en-fields"></div>
+          </div>
+        </details>
+      </section>
+
+      <div id="danger-zone" class="danger-zone" hidden>
+        <button type="button" id="delete" class="danger-link">この録音を消す</button>
+      </div>
     </div>
 
-    <fieldset id="listen" class="panel" hidden>
-      <legend>聴く</legend>
-      <label>原本 <audio id="orig-audio" controls preload="metadata"></audio></label>
-      <label id="mp3-field">公開中の MP3 <audio id="mp3-audio" controls preload="metadata"></audio></label>
-    </fieldset>
+    <div id="tab-sound" class="tab" role="tabpanel" aria-labelledby="tab-sound-button" hidden>
+      <p id="sound-waiting" class="notice" hidden></p>
+      <div id="failed" class="notice failed" hidden>
+        <span id="failed-text"></span>
+        <button type="button" id="retry">やり直す</button>
+      </div>
 
-    <fieldset id="mastering" class="panel" hidden>
-      <legend>マスタリング</legend>
-      <div id="mastering-record"></div>
-      <div class="choices">
-        <label class="radio"><input type="radio" name="source" value="auto"> 原本から自動で作る</label>
-        <label class="radio"><input type="radio" name="source" value="master"> 仕上げ版（いちばん新しいもの）を、手を入れずに公開する</label>
-      </div>
-      <fieldset id="profiles" class="choices">
-        <legend>マスタリングの型</legend>
-      </fieldset>
-      <div class="trim">
-        <label>頭を切る（秒） <input name="trim_start" inputmode="decimal" autocomplete="off"></label>
-        <button type="button" id="set-start">原本の今の位置を入れる</button>
-        <button type="button" id="play-cut-start">切る部分を聴く</button>
-      </div>
-      <div class="trim">
-        <label>終わりを切る（秒） <input name="trim_end" inputmode="decimal" autocomplete="off"></label>
-        <button type="button" id="set-end">原本の今の位置を入れる</button>
-        <button type="button" id="play-cut-end">切る部分を聴く</button>
-      </div>
-      <p id="suggested-hint" class="hint suggested" hidden>切る長さに候補を入れました（まだ使っていません）。「切る部分を聴く」で確かめ、よければ「マスタリングを保存してやり直す」。切らないなら欄を空にして保存</p>
-      <div class="row">
-        <label>目標の音量（LUFS） <input name="target_lufs" inputmode="decimal" autocomplete="off"></label>
-        <label>リミッターで削ってよい量（dB） <input name="max_limit_db" inputmode="decimal" autocomplete="off"></label>
-      </div>
-      <p class="hint">空欄は型の既定。切る長さは原本の頭と終わりから数える（原本は切らない）。おすすめは保存した分類と種類から決まる。「おすすめに従う」にしておくと、分類を直したときにおすすめに合わせて変わる</p>
-      <div class="actions">
-        <button type="button" id="use-suggestion" hidden>切る候補を入れる</button>
-        <button type="button" id="plan-reset">既定に戻す</button>
-        <button type="button" id="plan-save" class="primary">マスタリングを保存してやり直す</button>
-      </div>
-      <div class="row">
-        <label class="grow">仕上げ版を上げる（前に上げたものも原本も残る）
-          <input type="file" name="master" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
-        <button type="button" id="master-upload">上げる</button>
-      </div>
-    </fieldset>
+      <section id="listen" class="group" hidden>
+        <h3>聴く</h3>
+        <div class="listen">
+          <label>原本 <audio id="orig-audio" controls preload="metadata"></audio></label>
+          <label id="mp3-field">公開中の MP3 <audio id="mp3-audio" controls preload="metadata"></audio></label>
+        </div>
+      </section>
 
-    <div class="actions">
+      <div id="mastering" hidden>
+        <section class="group">
+          <h3>頭と終わりを切る</h3>
+          <p id="suggested-hint" class="notice caution" hidden></p>
+          <div class="trim">
+            <label>頭（秒） <input name="trim_start" inputmode="decimal" autocomplete="off"></label>
+            <button type="button" id="set-start">原本の<wbr>今の位置を入れる</button>
+            <button type="button" id="play-cut-start">切る部分を聴く</button>
+          </div>
+          <div class="trim">
+            <label>終わり（秒） <input name="trim_end" inputmode="decimal" autocomplete="off"></label>
+            <button type="button" id="set-end">原本の<wbr>今の位置を入れる</button>
+            <button type="button" id="play-cut-end">切る部分を聴く</button>
+          </div>
+          <p class="hint">原本の頭と終わりから数える（原本は切らない）。切った結果は、やり直した後の MP3 で聴く</p>
+          <button type="button" id="use-suggestion" class="start" hidden>切る候補を入れる</button>
+        </section>
+
+        <section class="group folds">
+          <details id="plan-more" class="more">
+            <summary>詳しい設定 <span id="plan-sum" class="sum"></span></summary>
+            <div class="more-body">
+              <fieldset class="choices">
+                <legend>作り方</legend>
+                <label class="radio"><input type="radio" name="source" value="auto"> 原本から自動で作る</label>
+                <label class="radio"><input type="radio" name="source" value="master"> 仕上げ版（いちばん新しいもの）を、手を入れずに公開する</label>
+              </fieldset>
+              <fieldset id="profiles" class="choices">
+                <legend>マスタリングの型</legend>
+              </fieldset>
+              <div class="row">
+                <label>目標の音量（LUFS） <input name="target_lufs" inputmode="decimal" autocomplete="off"></label>
+                <label>リミッターで削ってよい量（dB） <input name="max_limit_db" inputmode="decimal" autocomplete="off"></label>
+              </div>
+              <p class="hint">空欄は型の既定。おすすめは保存した分類と種類から決まる。「おすすめに従う」にしておくと、分類を直したときにおすすめに合わせて変わる</p>
+              <button type="button" id="plan-reset" class="start">既定に戻す</button>
+            </div>
+          </details>
+          <details id="master-more" class="more">
+            <summary>仕上げ版を上げる <span id="master-sum" class="sum"></span></summary>
+            <div class="more-body">
+              <p class="hint">自分で仕上げたファイルから、公開の MP3 を作る。前に上げたものも原本も残る</p>
+              <div class="row">
+                <label class="grow">仕上げ版のファイル
+                  <input type="file" name="master" accept="audio/*,.wav,.flac,.mp3,.m4a,.aif,.aiff"></label>
+                <button type="button" id="master-upload">上げる</button>
+              </div>
+            </div>
+          </details>
+          <details id="record-more" class="more">
+            <summary>マスタリングの記録 <span id="record-sum" class="sum"></span></summary>
+            <div id="mastering-record" class="more-body record-lines"></div>
+          </details>
+        </section>
+      </div>
+
+      <section id="downloads-group" class="group" hidden>
+        <h3>ダウンロード</h3>
+        <div id="downloads" class="pills"></div>
+      </section>
+    </div>
+
+    <div id="savebar" class="savebar">
       <button type="submit" id="submit" class="primary">アップロード</button>
-      <button type="button" id="cancel" hidden>やめる</button>
+      <button type="button" id="plan-save" class="primary" hidden>保存してやり直す</button>
+      <button type="button" id="cancel" class="quiet" hidden>やめる</button>
+      <span id="savebar-hint" class="hint" hidden>公開中なら、終わるまで前の MP3 で公開を続ける</span>
+      <progress id="progress" max="1" value="0" hidden></progress>
     </div>
-    <progress id="progress" max="1" value="0" hidden></progress>
   </form>
   </section>
 
   <section id="view-pending" hidden>
-    <h2>未公開</h2>
+    <div class="list-head"><h2>未公開</h2></div>
     <p class="hint">音声待ち・位置待ちの録音と、まだ一度も公開できていない録音（処理中・失敗）</p>
     <ul id="pending-list" class="list"></ul>
   </section>
 
   <section id="view-published" hidden>
-    <h2>公開中</h2>
+    <div class="list-head"><h2>公開中</h2><span id="published-count" class="count-line"></span></div>
+    <input type="search" id="search" placeholder="タイトル・場所・タグ・メモ・ファイル名で探す（英語も）" autocomplete="off">
     <div class="filters">
-      <input type="search" id="search" placeholder="タイトル・場所・タグ・メモ・ファイル名で探す（英語も）" autocomplete="off">
-      <div id="source-filter" class="chips"></div>
-      <div class="row">
-        <label class="radio"><input type="checkbox" id="no-photo"> 写真なしだけ</label>
-        <label class="radio"><input type="checkbox" id="no-en"> 英語なしだけ</label>
-      </div>
+      <div id="source-filter" class="contents"></div>
+      <span class="sep" aria-hidden="true"></span>
+      <button type="button" id="no-photo" class="chip" aria-pressed="false">写真なし</button>
+      <button type="button" id="no-en" class="chip" aria-pressed="false">英語なし</button>
     </div>
-    <p id="published-count" class="hint"></p>
     <ul id="published-list" class="list"></ul>
   </section>
 </main>
+<div id="message" class="toast" role="status" hidden>
+  <span id="message-text"></span>
+  <button type="button" id="message-close" aria-label="知らせを閉じる">×</button>
+</div>
 <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
 <script src="admin.js"></script>
 </body>
