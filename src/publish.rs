@@ -169,4 +169,27 @@ mod tests {
         // 英語のページは 1 つ下の階層にあるので、CSS と JS は上から読む
         assert!(en.1.contains("href=\"../style.css\"") && en.1.contains("src=\"../app.js\""));
     }
+
+    /// 地図のライブラリ（MapLibre の JS と CSS）は外の CDN から読むので、どのページも integrity で
+    /// 中身を確かめ、同じ版・同じ値にそろえる（版を上げるとき、1 つのページだけ直し忘れないように）。
+    /// 値が合っているかは、ブラウザで地図が出ることで確かめる（scripts/ui-check.sh）
+    #[test]
+    fn external_files_are_pinned_by_integrity() {
+        fn tags(html: &str) -> Vec<&str> {
+            html.split('<')
+                .filter(|t| t.contains("https://"))
+                .map(|t| t.split('>').next().unwrap_or(t))
+                .collect()
+        }
+        let admin = include_str!("../web/admin/index.html");
+        let first = tags(PUBLIC_ASSETS[0].1);
+        assert_eq!(first.len(), 2, "{first:?}");
+        for page in [PUBLIC_ASSETS[0].1, PUBLIC_ASSETS[1].1, admin] {
+            assert_eq!(tags(page), first);
+        }
+        for t in first {
+            assert!(t.contains(" integrity=\"sha384-"), "{t}");
+            assert!(t.contains(" crossorigin=\"anonymous\""), "{t}");
+        }
+    }
 }

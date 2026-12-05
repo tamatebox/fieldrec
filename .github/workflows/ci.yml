@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 毎週（日本時間の月曜 6 時台）cargo audit だけを回す。コードを触らない週でも、依存に出た脆弱性で
+  # 失敗して知らせが来る（知らせは、この cron を最後に変えた人に届く）
+  schedule:
+    - cron: '23 21 * * 0'
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +18,8 @@ jobs:
     name: cargo test + clippy + fmt
     # 動かすのは Linux のコンテナだけなので、Linux だけで確かめる
     runs-on: ubuntu-latest
+    # 定期の実行はコードが同じなので audit だけでよい
+    if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v4
 

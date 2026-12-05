@@ -1,0 +1,40 @@
+# 依存の新しい版を毎週見て PR を出す。CI（fmt・clippy・test・cargo audit）が通ったものを入れる
+version: 2
+updates:
+  # Rust の依存。patch と minor をそれぞれ 1 つの PR にまとめる（major は 1 つずつ）。
+  # Dependabot は版を数字の位置どおりに分けるので、0.x の crate（axum 0.8 → 0.9 など）の壊れうる更新も
+  # minor に入る。patch と分けておけば、minor の PR が落ちても patch は入れられる
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Tokyo
+    groups:
+      cargo-patch:
+        update-types: [patch]
+      cargo-minor:
+        update-types: [minor]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Tokyo
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Dockerfile の元イメージ（rust と alpine）。alpine の版を上げると ffmpeg の版も変わり、
+  # マスタリングの音が変わりうる。CI は Ubuntu の ffmpeg で試すので、この PR は e2e を Alpine の
+  # ffmpeg では通していない。入れる前に、手元でイメージを作って実録音の聴き比べをする（README「更新」）
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Asia/Tokyo

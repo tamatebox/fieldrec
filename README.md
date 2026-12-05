@@ -20,7 +20,7 @@
 
 - 公開ページに API やサーバーでの組み立ては無く、ファイルを返すだけ。MP3・写真・JS・CSS は Cloudflare のキャッシュが返すので、見る人が増えてもサーバーにはあまり届かない
 - 処理は 1 件ずつ順に行い、ffmpeg は優先度を下げて動かす
-- 地図を描くのは見る人のブラウザ（MapLibre GL、地球儀の表示）。タイルは OpenFreeMap（無料・キー不要）から、MapLibre の JS は unpkg から、ブラウザが直接読む。サーバーは地図の仕事をしない。どちらかが止まると地図は出ないが、一覧からは聴ける
+- 地図を描くのは見る人のブラウザ（MapLibre GL、地球儀の表示）。タイルは OpenFreeMap（無料・キー不要）から、MapLibre の JS は unpkg から（版を固定し、中身は integrity で確かめる）、ブラウザが直接読む。サーバーは地図の仕事をしない。どちらかが止まると地図は出ないが、一覧からは聴ける
 - 公開ページは最初は地図だけ。点を押すとその録音の詳細が、右上の「一覧」で地図に見えている録音の一覧が出る
 - 詳細では「Edited」（手を入れた MP3：自動のマスタリング、仕上げ版を使っていればそれ）と「Original」（録ったままの MP3、`audio/<ID>.raw.mp3`）を切り替えて聴ける。最初は Edited。鳴らしている途中で替えると、同じ場面から続ける（頭を切った分はずらす）
   - Original は原本を MP3 にしただけで、頭と終わりも切らず、音量も変えない（小さく録れたものは小さいまま）。ただし 0 dBFS を超える所がある 32bit float の原本は、MP3 では割れるので、ピークが -1.0 dBFS になるまで全体を下げる（32bit float は 0 dBFS より上の音まで録れる。書き出す前に下げるのは普通の手順）。整数の WAV は 0 dBFS を超えない。AAC や MP3 の原本がデコードでわずかに超えるのは下げずに元のまま出す
@@ -150,6 +150,7 @@
 ## まだ決めていないこと
 
 - 公開のホスト名
+- Alpine 3.25 に上げるか。3.24 の community（ffmpeg がある）の直しは 2026-11-01 で終わった（下の「更新」）。上げると ffmpeg が 8.1.4 から 9.1 になるので、実録音で聴き比べてから（2026-12-05）
 - Cloudflare のキャッシュの時間。今はアプリが何も指定しないので Cloudflare の既定（2 時間）になり、消した録音やマスタリングし直した MP3 が、最大 2 時間は前のまま見える。公開中の録音の頭を切る長さを変えると、その間は Edited と Original を切り替えた位置も、変えた分だけずれる（`recordings.json` は既定ではキャッシュされず、新しいずれの秒数が先に届く）
 - 真のピークの上限：仮に -1.0 dBTP 以下にしている（よく使われる値。聴いて確かめる）
 - 音量の方針：今は目標の音量までリミッターで削ってでも上げる。リニアだけにするか、削ってよい量に上限を付けるか。特に「音量の変化を残す」の型にどこまで残すか（実録音の A/B を聴いて決める）
@@ -183,11 +184,22 @@ ffmpeg と ffprobe が要る。データは `./data` に入る。
 
 ## サーバーで動かす
 
-- イメージ：`Dockerfile`（alpine に静的リンクのバイナリと ffmpeg、122MB 前後）。`v*` のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が amd64 と arm64 のイメージを `ghcr.io/tamatebox/fieldrec` に上げる
+- イメージ：`Dockerfile`（alpine に静的リンクのバイナリと ffmpeg、122MB 前後）。`v*` のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が amd64 と arm64 のイメージを `ghcr.io/tamatebox/fieldrec` に上げる。毎週の作り直しは下の「更新」
 - compose：`compose.example.yaml` を元にする。cloudflared を横に置く。値は `.env`（`.env.example`）
 - 置き場所：DB は速いディスク、原本と公開ファイルは大きなディスクでよい。アップロード途中のファイルは原本と同じファイルシステムに置く（移動が一瞬）
 - 入口：1 つのホスト名を Cloudflare Tunnel で `http://fieldrec:8080` へ向け、Access は `/admin` と `/admin/*` だけにかける。Access を抜ける道があっても、アプリが `/admin` の全部で Access の JWT を確かめる
 - 見張り：`/healthz` は認証なしで `ok` を返す
+
+## 更新
+
+セキュリティの直しは、イメージを作り直して入れ替えれば届く。データ（DB・原本・公開ファイル）はコンテナの外にあるので、入れ替えても消えない。
+
+- 気づく：Dependabot（`.github/dependabot.yml`）が毎週、Cargo の依存・GitHub Actions・Dockerfile の元イメージの新しい版を PR にする。CI は毎週 `cargo audit` だけも回し、依存に脆弱性が見つかると失敗して知らせる
+- 作り直す：`release.yml` は毎週（日本時間の月曜 3 時台）main からイメージを作り直し、`latest` と `weekly-<日付>`（例：`weekly-20261207`）を上げる。元イメージを取り直す。実行の段では Alpine のパッケージをすべて上げてから ffmpeg を入れ、その段はキャッシュを使わないので、コードが同じでも Alpine（OpenSSL など元イメージに入っているものも）と ffmpeg の直しが入る。`latest` は main の今の形になるので、main にはいつ出してもよいものだけを入れる
+- 入れる：サーバーの側で週に 1 回 `latest` を pull して作り直す（`/healthz` を見て、だめなら前のイメージに戻す）。横の cloudflared も同じ
+- Alpine の版は Dockerfile で固定している（今は 3.24）。ffmpeg は Alpine の community にあり、community は次の Alpine が出るまでしか直されない（Alpine は 5 月と 11 月に出る）。だから半年に 1 度は Alpine の版を上げる。上げると ffmpeg の版も変わり、マスタリングの音が変わりうる。CI は Ubuntu の ffmpeg で試すので、Alpine の ffmpeg は通っていない。手元でイメージを作り、e2e を通し、実録音の Edited を前の版と聴き比べてから入れる
+- 公開のリポジトリで 60 日のあいだ動きが無いと、GitHub は定期の実行（毎週の作り直しと `cargo audit`）を止める。止まったら Actions の画面から戻す
+- 地図の MapLibre は unpkg から読み、版を固定して integrity（SHA-384）で中身を確かめる。unpkg のファイルが書き換えられても、ブラウザは動かさない。版を上げるときは、3 つの HTML（`web/admin/index.html`、`web/public/index.html`、`web/public/en/index.html`）の版と integrity をそろえて直す（そろっていないと `cargo test` が落ちる）。値は `curl -s <URL> | openssl dgst -sha384 -binary | openssl base64 -A`
 
 ## テスト
 
@@ -198,7 +210,7 @@ cargo test                     # e2e は ffmpeg が要る。JWT の確認は ope
 scripts/ui-check.sh <保存先>   # 画面の通しの確認（Python の playwright と Chromium、ネットワーク）
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`）は、main への push と pull request で fmt・clippy・test（ffmpeg を入れて e2e も）と `cargo audit` を回す。画面の確認は手元だけ。
+GitHub Actions（`.github/workflows/ci.yml`）は、main への push と pull request で fmt・clippy・test（ffmpeg を入れて e2e も）と `cargo audit` を回す。毎週の定期では `cargo audit` だけを回す。画面の確認は手元だけ。
 
 `tests/e2e.rs` は、実際にサーバーを起動して、分割アップロード（間違った offset と再開を含む）→ マスタリング（「残す」は -20 LUFS、「そろえる」は -16 LUFS 前後、真のピーク -1.0 dBTP 以下）→ 公開の JSON → 編集（分類を直しておすすめの型が変わるときだけやり直し、その間も公開を続ける）→ 削除までを通す。ほかに次も確かめる：
 - 8kHz の素材の真のピーク

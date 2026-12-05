@@ -4,6 +4,10 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  # 毎週（日本時間の月曜 3 時台）main から作り直して latest を上げる。コードが同じでも、
+  # Alpine と ffmpeg の修正が入る
+  schedule:
+    - cron: '41 18 * * 0'
 
 permissions:
   contents: read
@@ -34,9 +38,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          # 毎週の作り直しには日付のタグも付ける（weekly-20261207）。新しいものに問題があれば、前の週へ戻せる
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=schedule,pattern={{date 'YYYYMMDD' tz='Asia/Tokyo'}},prefix=weekly-
             type=raw,value=latest,enable={{is_default_branch}}
 
       # arm64 は QEMU の上で Rust をビルドするので遅い（サーバーのアーキテクチャが決まれば絞れる）
@@ -48,5 +54,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # 元イメージ（rust、alpine）は毎回取り直す。Alpine のパッケージを入れる段（runtime）はキャッシュを
+          # 使わない：使うと、作り直しても前に入れた ffmpeg のままになる。Rust のビルドの段はキャッシュを使う
+          # （元の rust イメージが新しくなればビルドし直す）
+          pull: true
+          no-cache-filters: runtime
           cache-from: type=gha
           cache-to: type=gha,mode=max
