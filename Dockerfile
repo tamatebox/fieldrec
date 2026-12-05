@@ -10,7 +10,7 @@ RUN cargo build --release --locked && cp target/release/fieldrec /fieldrec
 
 # この段の名前（runtime）は release.yml がキャッシュを使わない段として指す。
 # ffmpeg は Alpine の community にあり、次の Alpine が出るとこの版では直されなくなる（README「更新」）
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 # 元イメージに入っているパッケージ（OpenSSL・zlib・busybox など）は apk add では上がらないので、先に上げる。
 # 真のピークを見るリミッターと測定に soxr を使う。無ければ処理がすべて失敗するので、ここで止める
 RUN apk upgrade --no-cache && apk add --no-cache ffmpeg \
