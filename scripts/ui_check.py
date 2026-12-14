@@ -31,6 +31,15 @@ def check(ok: bool, what: str) -> None:
         failures.append(what)
 
 
+# 言葉を替えるリンク（#lang）が地図の出典に重なっていないか。"hidden"（出していない）、"clear"、"overlap"
+LANG_CLEAR = """() => {
+  const l = document.querySelector('#lang'), s = getComputedStyle(l);
+  if (s.display === 'none' || s.visibility === 'hidden') return 'hidden';
+  const a = l.getBoundingClientRect(), b = document.querySelector('.maplibregl-ctrl-attrib').getBoundingClientRect();
+  return a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top ? 'clear' : 'overlap';
+}"""
+
+
 def watch(page, name: str) -> None:
     page.on("console", lambda m: m.type == "error" and errors.append(f"{name} console: {m.text}"))
     page.on("pageerror", lambda e: errors.append(f"{name} pageerror: {e}"))
@@ -336,6 +345,7 @@ with sync_playwright() as p:
     check("null" not in pub.inner_text(".top"), "絞り込みに余計な文字が出ない")
     check("\"main\"" in pub.evaluate("JSON.stringify(map.getPaintProperty('points', 'circle-color'))"),
           "点の色は主な音で決まる")
+    check(pub.evaluate(LANG_CLEAR) == "clear", "言葉を替えるリンクは右下に出て、地図の出典にかからない")
     pub.screenshot(path=str(SHOTS / "public-globe.png"))
 
     # 点を押すと詳細だけが出る
@@ -358,6 +368,7 @@ with sync_playwright() as p:
     # 一覧から開く
     pub.click("#list-toggle")
     check(pub.inner_text("#count") == "1 件の録音", "一覧を開くと 1 件出る")
+    check(pub.evaluate(LANG_CLEAR) == "clear", "広い画面で一覧を開くと、言葉を替えるリンクはパネルの左に出て、出典にかからない")
     filters = pub.locator("#filters")
     filters.get_by_role("button", name="自然現象").click()
     check(pub.inner_text("#count") == "1 件の録音", "ほかに聞こえる音でも絞り込みに当たる")
@@ -457,6 +468,18 @@ with sync_playwright() as p:
     pub.wait_for_function("document.querySelector('#message').textContent.includes('見つかりません')")
     check(pub.url.endswith("#/published") and pub.is_visible("#view-published"), "無い録音の編集は、一覧へ回す")
 
+    # タブレットの縦（iPad mini）：一覧を開くと、パネルの左では出典にかかるので、言葉を替えるリンクは出さない
+    t = browser.new_context(viewport={"width": 744, "height": 1133}, locale="ja-JP")
+    tp = t.new_page()
+    watch(tp, "tablet")
+    tp.goto(f"{BASE}/")
+    tp.wait_for_function("map.loaded()", timeout=30000)
+    check(tp.evaluate(LANG_CLEAR) == "clear", "タブレットの幅でも、言葉を替えるリンクは地図の出典にかからない")
+    tp.click("#list-toggle")
+    tp.wait_for_selector(".card")
+    check(tp.evaluate(LANG_CLEAR) == "hidden", "タブレットの幅で一覧を開くと、言葉を替えるリンクは出さない")
+    t.close()
+
     # ---- スマホの幅 ----
     m = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
     mp = m.new_page()
@@ -465,6 +488,7 @@ with sync_playwright() as p:
     # 狭い画面の出典は、たたまれる前（地図を読み終えて 5 秒まで）は開いている
     mp.wait_for_selector(".maplibregl-ctrl-attrib.maplibregl-compact", state="attached")
     check(mp.locator(".maplibregl-ctrl-attrib.maplibregl-compact-show").count() == 1, "スマホでも出典は最初に見せる")
+    check(mp.evaluate(LANG_CLEAR) == "hidden", "スマホで出典を広げている間は、言葉を替えるリンクを出さない（出典にかかる）")
     mp.wait_for_function("document.querySelector('#list-toggle').textContent.includes('1 件')", timeout=30000)
     # 出典は地図を読み終えてから 5 秒見せる（ソフトウェアで描くここでは、読み終えるまで数秒かかる）
     mp.wait_for_function("map.loaded()", timeout=30000)
@@ -472,6 +496,7 @@ with sync_playwright() as p:
     check(mp.is_hidden("#panel") and mp.is_visible("#list-toggle"), "スマホでも最初は地図だけ")
     check(mp.locator(".maplibregl-ctrl-attrib.maplibregl-compact").count() == 1
           and mp.locator(".maplibregl-compact-show").count() == 0, "出典の表示は 5 秒でたたむ")
+    check(mp.evaluate(LANG_CLEAR) == "clear", "出典をたたむと、言葉を替えるリンクが右下に出る")
     mp.screenshot(path=str(SHOTS / "mobile.png"))
     tops = mp.eval_on_selector_all("#filters .filter",
                                    "bs => bs.map((b) => Math.round(b.getBoundingClientRect().top))")

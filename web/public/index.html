@@ -2,6 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
+<meta name="robots" content="noindex, nofollow">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>fieldrec — フィールド録音の地図</title>
 <meta name="description" content="世界各地で録った生きもの、自然現象、人の営み、ラジオの音を、地球儀から探して聴けます。">
@@ -12,8 +13,7 @@
 <body>
 <div id="map" role="region" aria-label="録音の地図"></div>
 <header class="top">
-  <h1>fieldrec</h1>
-  <a id="lang" class="lang" href="en/" hreflang="en" lang="en">English</a>
+  <h1 class="visually-hidden">fieldrec</h1>
   <nav id="filters" aria-label="絞り込み"></nav>
 </header>
 <button id="list-toggle" class="list-toggle" aria-controls="panel" aria-expanded="false">一覧</button>
@@ -27,6 +27,7 @@
   </div>
   <article id="detail" hidden></article>
 </aside>
+<a id="lang" class="lang" href="en/" hreflang="en" lang="en">English</a>
 <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"
   integrity="sha384-nXMl9YiLoSG5KBPTFgvxVuIqQQcqIvo0bFrvoEaGJC6r7IibIzF1S36Zbf/sKBtL" crossorigin="anonymous"></script>
 <script src="app.js"></script>

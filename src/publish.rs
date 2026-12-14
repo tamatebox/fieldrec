@@ -21,6 +21,8 @@ const PUBLIC_ASSETS: &[(&str, &str)] = &[
     ("en/index.html", include_str!("../web/public/en/index.html")),
     ("app.js", include_str!("../web/public/app.js")),
     ("style.css", include_str!("../web/public/style.css")),
+    // 検索エンジンなどに読ませない（どのページにも noindex を付ける）
+    ("robots.txt", include_str!("../web/public/robots.txt")),
 ];
 
 pub fn audio_rel(id: &str) -> String {
@@ -166,6 +168,8 @@ mod tests {
         assert!(ids(ja.1).len() >= 10, "{:?}", ids(ja.1));
         assert_eq!(ids(ja.1), ids(en.1));
         assert!(ja.1.contains("<html lang=\"ja\">") && en.1.contains("<html lang=\"en\">"));
+        let noindex = "<meta name=\"robots\" content=\"noindex, nofollow\">";
+        assert!(ja.1.contains(noindex) && en.1.contains(noindex));
         // 英語のページは 1 つ下の階層にあるので、CSS と JS は上から読む
         assert!(en.1.contains("href=\"../style.css\"") && en.1.contains("src=\"../app.js\""));
     }
