@@ -304,6 +304,8 @@ pub fn write_meta_json(folder: &Path, rec: &Recording, pics: &[Photo]) -> std::i
         "en": rec.en,
         "recorded_on": rec.recorded_on, "audio_file": rec.audio_file, "audio_name": rec.audio_name,
         "created_at": rec.created_at,
+        // 公開をやめた（MP3 と写真は公開ディレクトリの外に置いている）
+        "hidden": rec.hidden,
         // 仕上げ版（master-<n>.<拡張子>）と、マスタリングの上書き（use_master なら最後の仕上げ版を公開）
         "masters": rec.masters, "plan": rec.plan,
         "photos": pics.iter().map(|p| json!({"file": p.file, "name": p.name})).collect::<Vec<_>>(),

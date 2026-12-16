@@ -473,7 +473,8 @@ with sync_playwright() as p:
     tp = t.new_page()
     watch(tp, "tablet")
     tp.goto(f"{BASE}/")
-    tp.wait_for_function("map.loaded()", timeout=30000)
+    # 地図は定義を読んだ後に作るので、まだ null のこともある（null のまま呼ぶと待たずに失敗する）
+    tp.wait_for_function("map?.loaded()", timeout=30000)
     check(tp.evaluate(LANG_CLEAR) == "clear", "タブレットの幅でも、言葉を替えるリンクは地図の出典にかからない")
     tp.click("#list-toggle")
     tp.wait_for_selector(".card")
@@ -491,7 +492,7 @@ with sync_playwright() as p:
     check(mp.evaluate(LANG_CLEAR) == "hidden", "スマホで出典を広げている間は、言葉を替えるリンクを出さない（出典にかかる）")
     mp.wait_for_function("document.querySelector('#list-toggle').textContent.includes('1 件')", timeout=30000)
     # 出典は地図を読み終えてから 5 秒見せる（ソフトウェアで描くここでは、読み終えるまで数秒かかる）
-    mp.wait_for_function("map.loaded()", timeout=30000)
+    mp.wait_for_function("map?.loaded()", timeout=30000)
     mp.wait_for_timeout(5500)
     check(mp.is_hidden("#panel") and mp.is_visible("#list-toggle"), "スマホでも最初は地図だけ")
     check(mp.locator(".maplibregl-ctrl-attrib.maplibregl-compact").count() == 1
@@ -727,7 +728,7 @@ with sync_playwright() as p:
 
     # ---- 管理画面：音声と写真はどちらが先でもよい ----
     page.click("#tab-info-button")
-    page.get_by_role("button", name="やめる").click()
+    page.get_by_role("button", name="やめる", exact=True).click()
     check(page.url.endswith("#/published") and page.is_visible("#view-published"), "「やめる」で来た一覧へ戻る")
     page.click(".tabs a[data-view=new]")
     check(page.input_value("input[name=title]") == "" and page.is_hidden("#mastering"),
@@ -978,6 +979,54 @@ with sync_playwright() as p:
     page.wait_for_function("document.querySelector('#message').textContent.includes('やり直します')")
     check(True, "やり直した後も、そのまま「保存してやり直す」で保存できる（古い rev で断られない）")
     page.wait_for_function("editingRec.status === 'ready'", timeout=90000)
+
+    wid_c = item_c.get_attribute("data-id")
+    # 公開をやめる：「情報」のいちばん下から。未公開の一覧に「非公開」の印で移り、公開ページから消える。戻すと元に戻る
+    page.click(".tabs a[data-view=published]")
+    item_c.locator(".item-link").click()
+    page.click("#tab-info-button")
+    check(page.is_visible("#visibility") and page.inner_text("#visibility-toggle") == "公開をやめる",
+          "公開中の録音の「情報」に「公開をやめる」が出る")
+    # 開いた後にほかの画面か処理で rev が変わっていたら、切り替えても新しい rev は取り込まない
+    # （取り込むと、古い欄のまま「保存してやり直す」が通ってしまう）
+    seen_rev = page.evaluate("editingRec.rev")
+    page.evaluate(f"fetch('api/recordings/{wid_c}/retry', {{ method: 'POST' }})")
+    page.wait_for_function(f"fetch('api/recordings').then((r) => r.json())"
+                           f".then((l) => l.find((x) => x.id === '{wid_c}').rev === {seen_rev} + 1)")
+    page.click("#visibility-toggle")
+    page.wait_for_function("document.querySelector('#message').textContent.includes('公開をやめました')")
+    check(page.evaluate("editingRec.rev") == seen_rev and page.evaluate("editingRec.hidden"),
+          "rev が変わった後に公開をやめても、画面の rev は古いまま（保存のときにサーバーが断る）")
+    check(page.inner_text("#visibility-toggle") == "公開する" and "非公開" in page.inner_text("#head-tags"),
+          "公開をやめると、ボタンが「公開する」になり、見出しに「非公開」が出る")
+    page.click("#tab-sound-button")
+    check(page.inner_text("#mp3-label") == "非公開の MP3" and page.is_visible("#mp3-field"),
+          "公開をやめても、「音」で MP3 を聴ける")
+    page.screenshot(path=str(SHOTS / "admin-hidden-sound.png"), full_page=True)
+    page.click("#tab-info-button")
+    page.screenshot(path=str(SHOTS / "admin-hidden.png"), full_page=True)
+    page.click(".tabs a[data-view=pending]")
+    hidden_item = page.locator("#pending-list .item", has_text="風の端")
+    # 上で rev を上げた（やり直しを積んだ）ので、終わるまでは「作り直し中」も並ぶ
+    check(hidden_item.locator(".status").all_inner_texts()[0] == "非公開" and hidden_item.locator(".play").count() == 0
+          and page.inner_text("#count-pending") == "1" and page.inner_text("#count-published") == "3",
+          "公開をやめた録音は、未公開の一覧に「非公開」の印で出る（▶ は出さない）")
+    page.screenshot(path=str(SHOTS / "admin-pending-hidden.png"), full_page=True)
+    pub.goto(f"{BASE}/")
+    pub.wait_for_function("document.querySelector('#list-toggle').textContent.includes('3 件')", timeout=30000)
+    check(True, "公開をやめた録音は、公開ページの一覧から消える")
+    # ページの fetch で 404 を取ると、画面のエラー（コンソール）に数えられるので、ページの外から聞く
+    gone = pub.request.get(f"{BASE}/audio/{wid_c}.mp3").status
+    check(gone == 404, f"公開をやめた録音の MP3 は、公開ページのアドレスでは聴けない（{gone}）")
+    hidden_item.locator(".item-link").click()
+    page.click("#visibility-toggle")
+    page.wait_for_function("document.querySelector('#message').textContent.includes('を公開しました')")
+    check(page.inner_text("#visibility-toggle") == "公開をやめる" and "公開中" in page.inner_text("#head-tags"),
+          "「公開する」で戻すと、見出しが「公開中」に戻る")
+    pub.goto(f"{BASE}/")
+    pub.wait_for_function("document.querySelector('#list-toggle').textContent.includes('4 件')", timeout=30000)
+    back = pub.request.get(f"{BASE}/audio/{wid_c}.mp3").status
+    check(back == 200, f"戻すと、公開ページの一覧と MP3 に戻る（{back}）")
 
     # 英語の無い録音も英語のページに出し、文は日本語のまま lang="ja" を付けて出す
     wid = item_c.get_attribute("data-id")

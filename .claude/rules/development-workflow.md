@@ -91,7 +91,7 @@ that reaches past one file, `query` the target and `impact` what you will change
 `file:line`s it names; after the change, `check`. It sees Rust and JavaScript imports only. Names
 that cross a boundary as strings are invisible to it — grep them: the `/admin/api/...` routes and
 the `/admin/preview/`, `/admin/originals/` paths (`src/web.rs` ↔ `web/admin/admin.js`), the JSON
-fields of `admin_view`, `CreateInput`, `PhotosInput`, `MetaInput`, `PlanInput` and `plan::Overrides`, and the
+fields of `admin_view`, `CreateInput`, `PhotosInput`, `MetaInput`, `PlanInput`, `VisibilityInput` and `plan::Overrides`, and the
 mastering receipt written by `mastering::render`, `render_master` and `worker.rs` (↔ `admin.js`),
 of `publish::feature` and `sources::definitions` (↔ `web/public/app.js` and `admin.js`), the public
 file paths (`publish::audio_rel`, `raw_rel`, `photo_rel`), the public page's way into the admin (the

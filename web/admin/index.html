@@ -119,6 +119,12 @@
         </details>
       </section>
 
+      <section id="visibility" class="group" hidden>
+        <h3>公開</h3>
+        <p id="visibility-text" class="hint"></p>
+        <button type="button" id="visibility-toggle" class="start"></button>
+      </section>
+
       <div id="danger-zone" class="danger-zone" hidden>
         <button type="button" id="delete" class="danger-link">この録音を消す</button>
       </div>
@@ -135,7 +141,7 @@
         <h3>聴く</h3>
         <div class="listen">
           <label>原本 <audio id="orig-audio" controls preload="metadata"></audio></label>
-          <label id="mp3-field">公開中の MP3 <audio id="mp3-audio" controls preload="metadata"></audio></label>
+          <label id="mp3-field"><span id="mp3-label">公開中の MP3</span> <audio id="mp3-audio" controls preload="metadata"></audio></label>
         </div>
       </section>
 
@@ -213,7 +219,7 @@
 
   <section id="view-pending" hidden>
     <div class="list-head"><h2>未公開</h2></div>
-    <p class="hint">音声待ち・位置待ちの録音と、まだ一度も公開できていない録音（処理中・失敗）</p>
+    <p class="hint">音声待ち・位置待ちの録音と、まだ一度も公開できていない録音（処理中・失敗）と、公開をやめた録音</p>
     <ul id="pending-list" class="list"></ul>
   </section>
 

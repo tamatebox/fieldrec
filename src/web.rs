@@ -26,7 +26,9 @@ use crate::db::{self, MasterFile, Photo, Recording};
 use crate::mastering;
 use crate::plan::{self, Overrides};
 use crate::profiles;
-use crate::publish::{Publisher, audio_rel, photo_rel, remove_public_files};
+use crate::publish::{
+    Publisher, audio_rel, files_dir, move_files, photo_rel, remove_public_files, unlisted_dir,
+};
 use crate::records::{self, MetaInput};
 use crate::sources;
 
@@ -371,7 +373,7 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
         let p = parts.input;
         let file = format!("photo-{i}{}", records::safe_ext(&p.original.name));
         move_file(&parts.original, &folder.join(&file)).map_err(internal)?;
-        move_public_photo(st, &id, position, &parts)?;
+        move_public_photo(st, &id, position, &parts, false)?;
         pics.push(Photo { position, file, name: clip(&p.original.name, 200), width: p.w, height: p.h });
     }
     let now = db::now();
@@ -401,6 +403,7 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
         masters: vec![],
         rev: 0,
         published_rev: None,
+        hidden: false,
         en: meta.en,
     };
     db::insert(&mut conn, &rec, &pics).map_err(internal)?;
@@ -411,11 +414,18 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
     Ok(admin_view(&rec, &pics))
 }
 
-/// 写真の縮小版 2 つを公開ディレクトリに置く（原本ではないので、前のものがあれば置き換わる）。
-fn move_public_photo(st: &AppState, id: &str, position: i64, parts: &PhotoParts) -> ApiResult<()> {
-    move_file(&parts.large, &st.settings.public_dir.join(photo_rel(id, position, false)))
-        .map_err(internal)?;
-    move_file(&parts.small, &st.settings.public_dir.join(photo_rel(id, position, true))).map_err(internal)
+/// 写真の縮小版 2 つを公開ディレクトリ（公開をやめた録音なら unlisted_dir）に置く
+/// （原本ではないので、前のものがあれば置き換わる）。
+fn move_public_photo(
+    st: &AppState,
+    id: &str,
+    position: i64,
+    parts: &PhotoParts,
+    hidden: bool,
+) -> ApiResult<()> {
+    let dir = files_dir(&st.settings, hidden);
+    move_file(&parts.large, &dir.join(photo_rel(id, position, false))).map_err(internal)?;
+    move_file(&parts.small, &dir.join(photo_rel(id, position, true))).map_err(internal)
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
@@ -428,7 +438,8 @@ async fn create_recording(State(st): State<AppState>, body: axum::body::Bytes) -
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
-/// 管理画面に返す形。公開ファイルは /admin/preview/ から見られる。
+/// 管理画面に返す形。公開ファイルは /admin/preview/ から見られる（公開をやめたものも）。
+/// published は一度でも MP3 ができたか、hidden は公開をやめたか（公開ページに出るのは published で hidden でないもの）。
 /// mastering は公開中の MP3 を作ったときの受領書（やり直し中なら前のもの）。
 /// recommended は保存した分類と種類から決めたおすすめの型（plan.profile が無ければ、これで作る）。
 /// suggestion は原本の測定から出した、頭と終わりを切る候補。使う型が操作音を探すときだけ出し、
@@ -444,6 +455,7 @@ fn admin_view(rec: &Recording, pics: &[Photo]) -> Value {
         "duration": rec.duration, "audio_name": rec.audio_name,
         "rev": rec.rev,
         "published": rec.published_rev.is_some(),
+        "hidden": rec.hidden,
         "gain_db": rec.mastering.get("gain_db"),
         "mastering": rec.mastering,
         "plan": rec.plan,
@@ -746,7 +758,8 @@ async fn add_photos(
         let folder = st.settings.originals_dir.join(&id);
         let tx =
             conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-        db::get(&tx, &id).map_err(internal)?.ok_or_else(not_found)?;
+        // 置き場所は、ロックの中で読んだ公開をやめたかどうかで決める（set_visibility と同じロック）
+        let hidden = db::get(&tx, &id).map_err(internal)?.ok_or_else(not_found)?.hidden;
         let existing = db::photos(&tx, &id).map_err(internal)?;
         if existing.len() + input.photos.len() > records::PHOTOS_MAX {
             return Err(too_many_photos());
@@ -769,7 +782,7 @@ async fn add_photos(
                 let _ = std::fs::remove_file(&path);
                 return Err(internal(e));
             }
-            move_public_photo(&st, &id, position, part)?;
+            move_public_photo(&st, &id, position, part, hidden)?;
             let photo = Photo { position, file, name: clip(&p.original.name, 200), width: p.w, height: p.h };
             db::insert_photo(&tx, &id, &photo).map_err(internal)?;
             position += 1;
@@ -780,9 +793,58 @@ async fn add_photos(
         drop(conn);
         records::write_meta_json(&folder, &rec, &pics).map_err(internal)?;
         // 公開中なら、公開の一覧に写真を足す
-        if rec.published_rev.is_some() {
+        if rec.published_rev.is_some() && !rec.hidden {
             st.publisher.rebuild();
         }
+        Ok(admin_view(&rec, &pics))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct VisibilityInput {
+    hidden: bool,
+}
+
+/// 公開をやめる（hidden: true）・公開に戻す（false）。一度でも MP3 ができた録音だけ。
+/// 公開のファイル（MP3・Original・写真）を公開ディレクトリと unlisted_dir の間で移し、公開の一覧を書き直す。
+/// 移すのは書き込みロックの中（ワーカーの置き換えと写真の追加も同じロックの中で置き場所を決める）。
+/// ファイルを移せなければ印も戻す。確定（commit）だけが失敗したときは、移したファイルを戻す。
+async fn set_visibility(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    if !records::is_id(&id) {
+        return Err(not_found());
+    }
+    let input: VisibilityInput = parse_json(&body)?;
+    let out = blocking(move || {
+        let mut conn = db::open(&st.settings.db_path()).map_err(internal)?;
+        let tx =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        let rec = db::get(&tx, &id).map_err(internal)?.ok_or_else(not_found)?;
+        if rec.published_rev.is_none() {
+            return Err(bad("まだ公開していません（音声と位置がそろうと、マスタリングして公開します）"));
+        }
+        if rec.hidden != input.hidden {
+            let positions: Vec<i64> =
+                db::photos(&tx, &id).map_err(internal)?.iter().map(|p| p.position).collect();
+            db::set_hidden(&tx, &id, input.hidden).map_err(internal)?;
+            move_files(&st.settings, &id, &positions, input.hidden).map_err(internal)?;
+            if let Err(e) = tx.commit() {
+                let _ = move_files(&st.settings, &id, &positions, !input.hidden);
+                return Err(internal(e));
+            }
+        } else {
+            drop(tx);
+        }
+        let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        let pics = db::photos(&conn, &id).map_err(internal)?;
+        drop(conn);
+        records::write_meta_json(&st.settings.originals_dir.join(&id), &rec, &pics).map_err(internal)?;
+        st.publisher.rebuild();
         Ok(admin_view(&rec, &pics))
     })
     .await?;
@@ -823,7 +885,10 @@ async fn attachment(mut res: Response) -> Response {
 
 pub fn router(state: AppState) -> Router {
     // ディレクトリへの転送は /admin/preview などの前置きを落とすので、しない
-    let preview = ServeDir::new(&state.settings.public_dir).append_index_html_on_directories(false);
+    // 公開をやめた録音のファイルは、公開ディレクトリに無ければ unlisted_dir から出す（同じアドレスのまま）
+    let preview = ServeDir::new(&state.settings.public_dir)
+        .append_index_html_on_directories(false)
+        .fallback(ServeDir::new(unlisted_dir(&state.settings)).append_index_html_on_directories(false));
     // 原本・仕上げ版のダウンロード（Range で途中から続けられる）。ファイル名は画面のリンクで付ける
     let originals: Router = Router::new()
         .fallback_service(
@@ -843,6 +908,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/recordings", get(list_recordings).post(create_recording))
         .route("/admin/api/recordings/{id}", axum::routing::patch(update_recording).delete(delete_recording))
         .route("/admin/api/recordings/{id}/retry", axum::routing::post(retry_recording))
+        .route("/admin/api/recordings/{id}/visibility", axum::routing::put(set_visibility))
         .route("/admin/api/recordings/{id}/plan", axum::routing::put(put_plan))
         .route("/admin/api/recordings/{id}/masters", axum::routing::post(upload_master))
         .route("/admin/api/recordings/{id}/audio", axum::routing::post(add_audio))

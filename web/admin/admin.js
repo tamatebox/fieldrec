@@ -23,14 +23,19 @@ function waitingFor(r) {
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 状態の印。一度公開したものは、やり直し中も、やり直しに失敗した後も、前の MP3 で公開を続ける。
-// 一覧では「公開中」は出さない（タブと同じなので）
+// 公開をやめたもの（hidden）は「非公開」を添える。一覧では「公開中」は出さない（タブと同じなので）
 function statusBadges(r, { list = false } = {}) {
   const badge = (cls, text) => el('span', { class: `status ${cls}` }, text);
+  const hidden = r.hidden ? [badge('hidden', '非公開')] : [];
   if (r.status === 'waiting') return [badge('waiting', waitingFor(r))];
-  if (r.status === 'processing') return [badge('processing', r.published ? '作り直し中' : '処理中')];
-  if (r.status === 'failed') return [badge('failed', r.published ? '作り直しに失敗' : '失敗')];
+  if (r.status === 'processing') return [...hidden, badge('processing', r.published ? '作り直し中' : '処理中')];
+  if (r.status === 'failed') return [...hidden, badge('failed', r.published ? '作り直しに失敗' : '失敗')];
+  if (r.hidden) return hidden;
   return list ? [] : [badge('ready', '公開中')];
 }
+
+// 公開ページに出ている（一度でも MP3 ができ、公開をやめていない）
+const isPublic = (r) => r.published && !r.hidden;
 
 // 「2026年12月5日」
 function longDate(d) {
@@ -983,7 +988,9 @@ function collectMeta() {
 
 function setBusy(on) {
   busy = on;
-  for (const id of ['#submit', '#cancel', '#plan-save', '#master-upload', '#delete', '#retry']) $(id).disabled = on;
+  for (const id of ['#submit', '#cancel', '#plan-save', '#master-upload', '#delete', '#retry', '#visibility-toggle']) {
+    $(id).disabled = on;
+  }
   // 送っている間は、送るファイルを変えさせない
   inputs.audio.disabled = on;
   inputs.photos.disabled = on;
@@ -1041,7 +1048,7 @@ function syncSavebar() {
   $('#submit').hidden = sound;
   $('#cancel').hidden = !editing || sound;
   $('#plan-save').hidden = !plan;
-  $('#savebar-hint').hidden = !plan || !editingRec?.published;
+  $('#savebar-hint').hidden = !plan || !(editingRec && isPublic(editingRec));
   $('#savebar').hidden = sound && !plan;
 }
 
@@ -1075,6 +1082,7 @@ function resetForm() {
   $('#record-head').hidden = true;
   $('#edit-tabs').hidden = true;
   $('#danger-zone').hidden = true;
+  $('#visibility').hidden = true;
   $('#audio-field').hidden = false;
   $('#files-title').textContent = 'ファイル';
   $('#photo-label').textContent = '写真を選ぶ';
@@ -1359,10 +1367,40 @@ function renderRecord(r) {
   $('#use-suggestion').hidden = !hasCut(r.suggestion);
   $('#failed').hidden = r.status !== 'failed';
   $('#failed-text').textContent = `マスタリングに失敗しました${r.error ? `：${r.error}` : ''}`
-    + (r.published ? '（前の MP3 で公開を続けています）' : '');
+    + (isPublic(r) ? '（前の MP3 で公開を続けています）' : '');
+  renderVisibility(r);
   renderDownloads(r);
   syncSavebar();
 }
+
+// 公開をやめる・戻す（「情報」のいちばん下）。一度でも MP3 ができた録音だけ
+function renderVisibility(r) {
+  $('#visibility').hidden = !r.published;
+  $('#visibility-text').textContent = r.hidden
+    ? '公開をやめています。地図と一覧に出ず、MP3 と写真もアドレスから開けません。公開すると、今の MP3 と写真で戻ります'
+    : '公開をやめると、地図と一覧から外し、MP3 と写真もアドレスから開けなくします。いつでも戻せます（Cloudflare のキャッシュに残った分は、しばらく見えることがあります）';
+  $('#visibility-toggle').textContent = r.hidden ? '公開する' : '公開をやめる';
+}
+
+$('#visibility-toggle').addEventListener('click', async () => {
+  const r = editingRec;
+  if (busy || !r) return;
+  const hide = !r.hidden;
+  try {
+    setBusy(true);
+    const view = await sendJson('PUT', `recordings/${r.id}/visibility`, { hidden: hide });
+    // 入れかけの値には触らず、状態だけ描き直す。その間にほかの画面か処理で rev が変わっていたら、
+    // 公開の印だけを替えて rev は古いまま残す（新しい rev を取り込むと、古い欄のまま「保存してやり直す」が
+    // 通ってしまう。「やり直す」と同じく、保存のときにサーバーに断らせる）
+    if (editing === r.id) showEditState(view.rev === r.rev ? view : { ...r, hidden: view.hidden });
+    message(hide ? `「${r.title}」の公開をやめました` : `「${r.title}」を公開しました`);
+    await refresh();
+  } catch (e) {
+    message(e.message, true);
+  } finally {
+    setBusy(false);
+  }
+});
 
 function renderMastering(r) {
   // 音声と位置がそろうまでは、マスタリングの欄を出さない（サーバーも受けない）
@@ -1535,6 +1573,7 @@ function renderListen(r) {
   setSrc(mp3Audio, r?.preview_audio);
   $('#listen').hidden = !r?.original;
   $('#mp3-field').hidden = !r?.preview_audio;
+  $('#mp3-label').textContent = r?.hidden ? '非公開の MP3' : '公開中の MP3';
 }
 
 // 原本の長さ。録音の duration は切った後の MP3 の長さなので使わない
@@ -1613,7 +1652,8 @@ const fileName = (s) => s.replace(/[/\\:*?"<>|\u0000-\u001f]/g, '_');
 function renderDownloads(r) {
   const links = [
     r.original ? el('a', { href: r.original, download: fileName(`${r.id}_${r.audio_name || r.original.split('/').pop()}`) }, '原本') : null,
-    r.published ? el('a', { href: r.preview_audio, download: fileName(`${r.id}_${r.title}.mp3`) }, '公開中の MP3') : null,
+    r.published ? el('a', { href: r.preview_audio, download: fileName(`${r.id}_${r.title}.mp3`) },
+      r.hidden ? '非公開の MP3' : '公開中の MP3') : null,
     ...r.masters.map((m, i) => el('a', { href: m.url, download: fileName(`${r.id}_${m.name || m.file}`) },
       r.masters.length > 1 ? `仕上げ版 ${i + 1}` : '仕上げ版')),
   ].filter(Boolean);
@@ -1676,10 +1716,12 @@ function togglePlay(r) {
 function item(r) {
   const thumb = r.photos[0]?.thumb;
   const en = enMark(r);
-  const play = r.preview_audio
+  // ▶ は公開中の一覧にだけ出す（公開をやめたものは未公開の一覧に入る）
+  const playable = r.preview_audio && !r.hidden;
+  const play = playable
     ? el('button', { type: 'button', class: 'play', 'data-title': r.title, onclick: () => togglePlay(r) })
     : el('span', {});
-  if (r.preview_audio) setPlayButton(play, listPlaying === r.id && !listAudio.paused);
+  if (playable) setPlayButton(play, listPlaying === r.id && !listAudio.paused);
   return el('li', { class: 'item', 'data-id': r.id, 'data-status': r.status },
     play,
     el('a', { class: 'item-link', href: `#/edit/${r.id}` },
@@ -1732,7 +1774,7 @@ for (const id of ['#no-photo', '#no-en']) {
 const listOrEmpty = (list, empty) => (list.length ? list.map(item) : [el('li', { class: 'empty' }, empty)]);
 
 function renderPublished() {
-  const all = items.filter((r) => r.published);
+  const all = items.filter(isPublic);
   const terms = fold($('#search').value).split(/\s+/).filter(Boolean);
   const noPhoto = pressed('#no-photo');
   const noEn = pressed('#no-en');
@@ -1744,9 +1786,9 @@ function renderPublished() {
   $('#published-list').replaceChildren(...listOrEmpty(shown, all.length ? '当てはまる録音はありません' : 'まだありません'));
 }
 
-// 未公開：待ち（音声か位置がまだ無い）と、まだ一度も公開できていないもの（処理中・失敗）
+// 未公開：待ち（音声か位置がまだ無い）と、まだ一度も公開できていないもの（処理中・失敗）と、公開をやめたもの
 function renderLists() {
-  const pending = items.filter((r) => !r.published);
+  const pending = items.filter((r) => !isPublic(r));
   $('#pending-list').replaceChildren(...listOrEmpty(pending, '未公開の録音はありません'));
   $('#count-pending').textContent = String(pending.length);
   $('#count-published').textContent = String(items.length - pending.length);

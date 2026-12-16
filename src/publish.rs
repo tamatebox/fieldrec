@@ -4,8 +4,12 @@
 //! data/recordings.json を書き直すだけで、見る人の数に応じた処理はしない。
 //! 英語のページ（en/index.html）は同じ app.js・style.css・data を読み、言葉だけを替える。
 //! MP3 は録音ごとに 2 つ：マスタリングした audio/<id>.mp3 と、録ったままの audio/<id>.raw.mp3。
+//!
+//! 公開をやめた録音（db の hidden）の MP3 と写真は、公開ディレクトリの外の unlisted_dir に、
+//! 同じ並び（audio/・photos/）で置く。公開ページのアドレスを知っていても届かず、管理画面の
+//! /admin/preview は公開ディレクトリに無ければ unlisted_dir から出す。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +40,78 @@ pub fn raw_rel(id: &str) -> String {
 
 pub fn photo_rel(id: &str, position: i64, small: bool) -> String {
     format!("photos/{id}-{position}{}.jpg", if small { "-s" } else { "" })
+}
+
+/// 公開をやめた録音の MP3 と写真の置き場所。公開ディレクトリから出さないように、原本の側に置く
+/// （_uploads・_deleted と並ぶ。原本の録音のフォルダではないので、ID と取り違えない）
+pub fn unlisted_dir(settings: &Settings) -> PathBuf {
+    settings.originals_dir.join("_unlisted")
+}
+
+/// 録音の公開のファイル（MP3・写真）を置く場所。公開をやめていれば unlisted_dir
+pub fn files_dir(settings: &Settings, hidden: bool) -> PathBuf {
+    if hidden { unlisted_dir(settings) } else { settings.public_dir.clone() }
+}
+
+/// 録音の公開のファイル（置き場所からの相対パス）
+fn file_rels(id: &str, positions: &[i64]) -> Vec<String> {
+    let mut rels = vec![audio_rel(id), raw_rel(id)];
+    for &p in positions {
+        rels.push(photo_rel(id, p, false));
+        rels.push(photo_rel(id, p, true));
+    }
+    rels
+}
+
+/// dst を作るあいだの作りかけの名前（dst の隣）。名前に乱数を入れ、公開ディレクトリに置いても
+/// アドレスを推し量れないようにする（作っている途中で公開をやめても、作りかけは公開ディレクトリに残るので）
+pub fn tmp_for(dst: &Path) -> PathBuf {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("乱数が取れません");
+    let mut name = dst.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", b.iter().map(|x| format!("{x:02x}")).collect::<String>()));
+    PathBuf::from(name)
+}
+
+/// src を dst に移し、前のものがあれば置き換える。別のファイルシステム（公開ディレクトリと原本は
+/// 別のディスクでよい）なら、dst の隣に写してから名前を替え、src を消す（途中で止まっても dst は前のまま）。
+pub fn move_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let mut part = dst.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let copied = std::fs::copy(src, &part).and_then(|_| std::fs::File::open(&part)?.sync_all());
+    if let Err(e) = copied.and_then(|_| std::fs::rename(&part, dst)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::remove_file(src)
+}
+
+/// 録音の公開のファイルを、公開ディレクトリと unlisted_dir の間で移す（hide なら unlisted_dir へ）。
+/// 無いファイル（raw をまだ作っていないなど）は飛ばす。途中で失敗したら、移した分を戻してから失敗を返す。
+pub fn move_files(settings: &Settings, id: &str, positions: &[i64], hide: bool) -> std::io::Result<()> {
+    let (from, to) = (files_dir(settings, !hide), files_dir(settings, hide));
+    let mut moved = Vec::new();
+    for rel in file_rels(id, positions) {
+        let src = from.join(&rel);
+        if !src.is_file() {
+            continue;
+        }
+        if let Err(e) = move_replacing(&src, &to.join(&rel)) {
+            for rel in moved.iter().rev() {
+                let _ = move_replacing(&to.join(rel), &from.join(rel));
+            }
+            return Err(e);
+        }
+        moved.push(rel);
+    }
+    Ok(())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -91,7 +167,7 @@ pub fn feature(rec: &Recording, pics: &[Photo], raw: bool) -> Value {
     })
 }
 
-/// 公開中（一度でも MP3 ができた）録音の一覧と、分類と項目の定義を書き出す。件数を返す。
+/// 公開中（一度でも MP3 ができ、公開をやめていない）録音の一覧と、分類と項目の定義を書き出す。件数を返す。
 /// マスタリングし直している間も、前の MP3 で一覧に残す。
 pub fn write_index(settings: &Settings) -> Result<usize, String> {
     let conn = db::open(&settings.db_path()).map_err(|e| e.to_string())?;
@@ -110,14 +186,12 @@ pub fn write_index(settings: &Settings) -> Result<usize, String> {
     Ok(recs.len())
 }
 
+/// 録音の公開のファイルを消す（公開ディレクトリと unlisted_dir の両方から）
 pub fn remove_public_files(settings: &Settings, id: &str, positions: &[i64]) {
-    let mut rels = vec![audio_rel(id), raw_rel(id)];
-    for &p in positions {
-        rels.push(photo_rel(id, p, false));
-        rels.push(photo_rel(id, p, true));
-    }
-    for rel in rels {
-        let _ = std::fs::remove_file(settings.public_dir.join(rel));
+    for rel in file_rels(id, positions) {
+        for dir in [files_dir(settings, false), files_dir(settings, true)] {
+            let _ = std::fs::remove_file(dir.join(&rel));
+        }
     }
 }
 
@@ -155,6 +229,64 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hiding_moves_the_files_out_of_the_public_directory_and_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let settings = Settings::from_lookup(|k| (k == "FIELDREC_DATA_DIR").then(|| data.clone()));
+        let id = "20261215-000001";
+        // raw はまだ無い。写真は 1 枚（大・小）
+        let rels = [audio_rel(id), photo_rel(id, 0, false), photo_rel(id, 0, true)];
+        for rel in &rels {
+            write_atomic(&settings.public_dir.join(rel), rel.as_bytes()).unwrap();
+        }
+        move_files(&settings, id, &[0], true).unwrap();
+        for rel in &rels {
+            assert!(!settings.public_dir.join(rel).exists(), "{rel}");
+            assert_eq!(std::fs::read(unlisted_dir(&settings).join(rel)).unwrap(), rel.as_bytes());
+        }
+        assert!(!unlisted_dir(&settings).join(raw_rel(id)).exists());
+        move_files(&settings, id, &[0], false).unwrap();
+        for rel in &rels {
+            assert_eq!(std::fs::read(settings.public_dir.join(rel)).unwrap(), rel.as_bytes());
+            assert!(!unlisted_dir(&settings).join(rel).exists(), "{rel}");
+        }
+        // 移せないものがあれば、移した分を戻す（置き場所の写真の場所をファイルでふさぐ）
+        std::fs::remove_dir_all(unlisted_dir(&settings).join("photos")).unwrap();
+        std::fs::write(unlisted_dir(&settings).join("photos"), b"x").unwrap();
+        assert!(move_files(&settings, id, &[0], true).is_err());
+        for rel in &rels {
+            assert!(settings.public_dir.join(rel).exists(), "{rel}");
+        }
+        assert!(!unlisted_dir(&settings).join(audio_rel(id)).exists());
+        // 消すときは、どちらの場所からも消す
+        std::fs::remove_file(unlisted_dir(&settings).join("photos")).unwrap();
+        write_atomic(&unlisted_dir(&settings).join(raw_rel(id)), b"raw").unwrap();
+        remove_public_files(&settings, id, &[0]);
+        for rel in rels.iter().chain([&raw_rel(id)]) {
+            assert!(!settings.public_dir.join(rel).exists() && !unlisted_dir(&settings).join(rel).exists());
+        }
+    }
+
+    #[test]
+    fn a_move_that_cannot_finish_keeps_the_source() {
+        // rename できないとき（ここでは dst が中身のあるディレクトリ）は写す道を通る。最後の名前替えも
+        // できないので、写した .part を片付けて失敗し、src は残る
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.mp3");
+        std::fs::write(&src, b"new").unwrap();
+        let dst = dir.path().join("x").join("a.mp3");
+        std::fs::create_dir_all(dst.join("inside")).unwrap();
+        assert!(move_replacing(&src, &dst).is_err());
+        assert!(src.exists() && !dir.path().join("x").join("a.mp3.part").exists());
+        // ふつうは置き換わる
+        std::fs::remove_dir_all(&dst).unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        move_replacing(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert!(!src.exists());
+    }
 
     fn ids(html: &str) -> Vec<&str> {
         html.split(" id=\"").skip(1).filter_map(|s| s.split('"').next()).collect()

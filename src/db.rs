@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS recordings (
     rev           INTEGER NOT NULL DEFAULT 0,
     -- 公開中の MP3 を作った rev。NULL ならまだ公開していない
     published_rev INTEGER,
+    -- 公開をやめた（1）。MP3 と写真は公開ディレクトリの外（publish::unlisted_dir）に置く
+    hidden        INTEGER NOT NULL DEFAULT 0,
     -- 英語のページに出す文（records::validate_en。キーは title・place・note と言葉の項目）
     en            TEXT NOT NULL DEFAULT '{}'
 );
@@ -96,6 +98,8 @@ pub struct Recording {
     pub masters: Vec<MasterFile>,
     pub rev: i64,
     pub published_rev: Option<i64>,
+    /// 公開をやめた（MP3 ができていても公開の一覧に載せず、公開のファイルは publish::unlisted_dir に置く）
+    pub hidden: bool,
     /// 英語のページに出す文（無い項目は日本語のまま出す）
     pub en: Map<String, Value>,
 }
@@ -142,7 +146,8 @@ pub fn open(path: &Path) -> Result<Connection> {
 const COLUMNS: &[&str] = &["sources", "analysis", "plan", "masters", "rev", "published_rev"];
 
 /// 使い始めた後に足した列。無ければ既定の値で足す（ほかの列と値には触らない）
-const ADDED: &[(&str, &str)] = &[("en", "TEXT NOT NULL DEFAULT '{}'")];
+const ADDED: &[(&str, &str)] =
+    &[("en", "TEXT NOT NULL DEFAULT '{}'"), ("hidden", "INTEGER NOT NULL DEFAULT 0")];
 
 pub fn init(path: &Path) -> std::result::Result<(), String> {
     let conn = open(path).map_err(|e| e.to_string())?;
@@ -200,6 +205,7 @@ fn recording(row: &Row) -> Result<Recording> {
         masters: json_col(row, "masters")?,
         rev: row.get("rev")?,
         published_rev: row.get("published_rev")?,
+        hidden: row.get("hidden")?,
         en: json_col(row, "en")?,
     })
 }
@@ -216,12 +222,13 @@ pub fn list(conn: &Connection, status: Option<&str>) -> Result<Vec<Recording>> {
     stmt.query_map([status], recording)?.collect()
 }
 
-/// 公開中の録音（一度でも MP3 ができたもの）。マスタリングし直している間や、し直しに失敗した後も、
-/// 前の MP3 で公開を続ける。録音日の新しい順。MP3 は位置がそろってから作るので、位置は必ずあるが、
-/// 地図に出せないものは念のため外す。
+/// 公開中の録音（一度でも MP3 ができ、公開をやめていないもの）。マスタリングし直している間や、
+/// し直しに失敗した後も、前の MP3 で公開を続ける。録音日の新しい順。MP3 は位置がそろってから作るので、
+/// 位置は必ずあるが、地図に出せないものは念のため外す。
 pub fn list_published(conn: &Connection) -> Result<Vec<Recording>> {
     let mut stmt = conn.prepare(
-        "SELECT * FROM recordings WHERE published_rev IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL
+        "SELECT * FROM recordings WHERE published_rev IS NOT NULL AND hidden = 0
+            AND lat IS NOT NULL AND lon IS NOT NULL
          ORDER BY recorded_on DESC, created_at DESC",
     )?;
     stmt.query_map([], recording)?.collect()
@@ -407,6 +414,17 @@ pub fn set_failed(conn: &Connection, id: &str, rev: i64, error: &str) -> Result<
     Ok(n == 1)
 }
 
+/// 公開をやめる（true）・公開に戻す（false）。一度でも MP3 ができた録音にだけ書き、書いたら true。
+/// まだ公開していない録音は false（音声と位置がそろったら公開する決まりは変えない）。
+/// 公開のファイルを移すのは呼び手（同じ書き込みロックの中で移す）。
+pub fn set_hidden(conn: &Connection, id: &str, hidden: bool) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE recordings SET hidden = ?2, updated_at = ?3 WHERE id = ?1 AND published_rev IS NOT NULL",
+        params![id, hidden, now()],
+    )?;
+    Ok(n == 1)
+}
+
 pub fn delete(conn: &Connection, id: &str) -> Result<()> {
     conn.execute("DELETE FROM recordings WHERE id = ?1", [id])?;
     Ok(())
@@ -447,6 +465,7 @@ pub(crate) mod tests {
             masters: vec![],
             rev: 0,
             published_rev: None,
+            hidden: false,
             en: Map::new(),
         };
         insert(&mut conn, &rec, &[]).unwrap();
@@ -591,6 +610,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_hidden_recording_leaves_the_public_list_until_shown_again() {
+        let (_dir, conn, rec) = setup();
+        // まだ公開していない録音は、公開をやめられない
+        assert!(!set_hidden(&conn, &rec.id, true).unwrap());
+        assert!(!get(&conn, &rec.id).unwrap().unwrap().hidden);
+        assert!(set_ready(&conn, &rec.id, 0, 8.0, &json!({})).unwrap());
+        assert!(set_hidden(&conn, &rec.id, true).unwrap());
+        assert!(list_published(&conn).unwrap().is_empty());
+        // やり直しても、公開をやめたまま
+        assert!(requeue(&conn, &rec.id).unwrap());
+        assert!(set_ready(&conn, &rec.id, 1, 8.0, &json!({})).unwrap());
+        let now = get(&conn, &rec.id).unwrap().unwrap();
+        assert_eq!((now.hidden, now.published_rev), (true, Some(1)));
+        assert!(list_published(&conn).unwrap().is_empty());
+        assert!(set_hidden(&conn, &rec.id, false).unwrap());
+        assert_eq!(list_published(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
     fn an_old_database_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.sqlite3");
@@ -616,13 +654,16 @@ pub(crate) mod tests {
     #[test]
     fn a_column_added_later_is_added_to_an_existing_database() {
         let (dir, mut conn, rec) = setup();
-        // 英語の列を足す前の DB（ほかの列は今の形）
-        conn.execute_batch("ALTER TABLE recordings DROP COLUMN en").unwrap();
+        // 英語と公開をやめる印の列を足す前の DB（ほかの列は今の形）
+        conn.execute_batch(
+            "ALTER TABLE recordings DROP COLUMN en; ALTER TABLE recordings DROP COLUMN hidden",
+        )
+        .unwrap();
         drop(conn);
         let path = dir.path().join("t.sqlite3");
         init(&path).unwrap();
         conn = open(&path).unwrap();
         let now = get(&conn, &rec.id).unwrap().unwrap();
-        assert_eq!((now.title, now.en), (rec.title, Map::new()));
+        assert_eq!((now.title, now.en, now.hidden), (rec.title, Map::new(), false));
     }
 }

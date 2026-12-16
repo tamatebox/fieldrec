@@ -346,7 +346,14 @@ fn upload_master_publish_edit_delete() {
         (&rec["rev"], &rec["preview_audio"]),
         (&json!(1), &json!(format!("preview/audio/{id}.mp3?v=1")))
     );
-    assert!(!public.join(format!("audio/{id}.mp3.tmp")).exists());
+    // 作りかけ（audio/<ID>.mp3.<乱数>.tmp）は残らない
+    let leftovers: Vec<_> = std::fs::read_dir(public.join("audio"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
     assert_eq!(rec["mastering"]["plan"]["profile"], "even", "{rec}");
     let loud = mastering::measure(&mp3, &[]).unwrap();
     assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
@@ -356,11 +363,73 @@ fn upload_master_publish_edit_delete() {
         (&json!(["anthrophony", "biophony"]), &json!({"kind": ["祭り"]}))
     );
 
+    // 公開をやめると一覧から外れ、MP3・raw・写真は公開ディレクトリの外（_unlisted）に移る。
+    // 公開ページのアドレスでは届かず、管理画面の試聴は同じアドレスで聴ける
+    let unlisted = originals.join("_unlisted");
+    let public_files = [
+        format!("audio/{id}.mp3"),
+        format!("audio/{id}.raw.mp3"),
+        format!("photos/{id}-0.jpg"),
+        format!("photos/{id}-0-s.jpg"),
+    ];
+    let visibility = format!("/admin/api/recordings/{id}/visibility");
+    let (status, view) = c.json("PUT", &visibility, Some(json!({"hidden": true})));
+    assert_eq!((status, &view["hidden"], &view["published"]), (200, &json!(true), &json!(true)), "{view}");
+    assert_eq!(read_index(&public)["features"], json!([]));
+    for rel in &public_files {
+        assert!(!public.join(rel).exists() && unlisted.join(rel).exists(), "{rel}");
+        assert_eq!(c.json("GET", &format!("/{rel}"), None).0, 404, "{rel}");
+        assert_eq!(c.json("GET", &format!("/admin/preview/{rel}"), None).0, 200, "{rel}");
+    }
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(originals.join(&id).join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["hidden"], true);
+    // 公開をやめている間に足した写真も、公開ディレクトリではなく _unlisted に置く。一覧には出さない
+    let more = [
+        "4f8fad5b-d9cb-469f-a165-70867728950e",
+        "5f8fad5b-d9cb-469f-a165-70867728950e",
+        "6f8fad5b-d9cb-469f-a165-70867728950e",
+    ];
+    for uid in &more {
+        c.upload(uid, &jpg);
+    }
+    let (status, view) = c.json(
+        "POST",
+        &format!("/admin/api/recordings/{id}/photos"),
+        Some(json!({"photos": [{
+            "original": {"upload": more[0], "name": "IMG_0002.HEIC"},
+            "large": {"upload": more[1]}, "small": {"upload": more[2]}, "w": 64, "h": 48
+        }]})),
+    );
+    assert_eq!((status, &view["photos"][1]["position"]), (200, &json!(1)), "{view}");
+    for rel in [format!("photos/{id}-1.jpg"), format!("photos/{id}-1-s.jpg")] {
+        assert!(!public.join(&rel).exists() && unlisted.join(&rel).exists(), "{rel}");
+        assert_eq!(c.json("GET", &format!("/admin/preview/{rel}"), None).0, 200, "{rel}");
+    }
+    assert_eq!(read_index(&public)["features"], json!([]));
+    // 同じ指定をもう一度送っても変わらない。公開に戻すと、同じファイルで一覧に戻る
+    assert_eq!(c.json("PUT", &visibility, Some(json!({"hidden": true}))).1["hidden"], true);
+    let (status, view) = c.json("PUT", &visibility, Some(json!({"hidden": false})));
+    assert_eq!((status, &view["hidden"]), (200, &json!(false)), "{view}");
+    let props = &read_index(&public)["features"][0]["properties"];
+    assert_eq!((&props["id"], &props["raw"]), (&json!(id), &json!(format!("audio/{id}.raw.mp3"))));
+    let props = &read_index(&public)["features"][0]["properties"];
+    assert_eq!(props["photos"].as_array().unwrap().len(), 2, "{props}");
+    for rel in public_files.iter().chain([&format!("photos/{id}-1.jpg"), &format!("photos/{id}-1-s.jpg")]) {
+        assert!(public.join(rel).exists() && !unlisted.join(rel).exists(), "{rel}");
+        assert_eq!(c.json("GET", &format!("/{rel}"), None).0, 200, "{rel}");
+    }
+    // 公開をやめたまま消しても、_unlisted に残さない
+    assert_eq!(c.json("PUT", &visibility, Some(json!({"hidden": true}))).0, 200);
+
     // 消すと一覧と公開ファイルから外れ、原本は _deleted に移る
     let (status, _) = c.json("DELETE", &format!("/admin/api/recordings/{id}"), None);
     assert_eq!(status, 204);
     assert_eq!(read_index(&public)["features"], json!([]));
     assert!(!mp3.exists() && !raw.exists());
+    for rel in &public_files {
+        assert!(!unlisted.join(rel).exists(), "{rel}");
+    }
     assert!(!originals.join(&id).exists());
     assert_eq!(std::fs::read_dir(originals.join("_deleted")).unwrap().count(), 1);
 }
@@ -413,8 +482,9 @@ fn audio_and_photos_in_either_order() {
     );
     let a = view["id"].as_str().unwrap().to_string();
     let at = |rest: &str| format!("/admin/api/recordings/{a}{rest}");
-    // 待ちの間は、マスタリングの操作を断る
+    // 待ちの間は、マスタリングの操作を断る。まだ公開していないので、公開をやめることもできない
     assert_eq!(c.json("POST", &at("/retry"), None).0, 400);
+    assert_eq!(c.json("PUT", &at("/visibility"), Some(json!({"hidden": true}))).0, 400);
     assert_eq!(c.json("PUT", &at("/plan"), Some(json!({"rev": 0, "plan": {}}))).0, 400);
     c.upload(&uid(0x20), &wav);
     assert_eq!(c.json("POST", &at("/masters"), Some(json!({"upload": uid(0x20), "name": "m.wav"}))).0, 400);
