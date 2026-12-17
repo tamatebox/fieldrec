@@ -198,7 +198,9 @@ pub static SOURCES: &[Source] = &[
             ),
             literal("frequency", "周波数", "Frequency", "例：9410 kHz、82.5 MHz"),
             text("station", "局名", "Station", "例：BBC World Service"),
-            literal("time_utc", "受信した時刻（UTC）", "Time received (UTC)", "例：21:30"),
+            // 番組表と突き合わせないので、現地の時刻で書く。キーが time_utc なのは初めは UTC だった名残で、
+            // 保存した録音の details に残っているキーを変えないため
+            literal("time_utc", "受信した時刻（現地）", "Time received (local)", "例：21:30"),
             text("language", "言語", "Language", "例：タイ語"),
             multi(
                 "content",
