@@ -26,6 +26,11 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
   'October', 'November', 'December'];
 
 const $ = (sel, root = document) => root.querySelector(sel);
+// 管理画面を開いたことのあるブラウザ（印がある）にだけ、隅の「録音を足す」と詳細の「編集」を出す。
+// 印は見た目だけのもので、/admin は Access が守る。サーバーには何も聞かない
+const ADMIN = (() => {
+  try { return localStorage.getItem('fieldrec-admin') === '1'; } catch { return false; } // 読めなければ出さない
+})();
 // 一覧と詳細を下のシートに出す幅（style.css の @media (max-width: 720px) と同じ）
 const NARROW = matchMedia('(max-width: 720px)');
 
@@ -374,16 +379,12 @@ function renderDetail(r) {
     controls: true, preload: 'metadata', src: r.audio, controlslist: 'nodownload noplaybackrate',
     oncontextmenu: (e) => e.preventDefault(),
   });
-  // 管理画面を開いたことのあるブラウザ（印がある）にだけ、この録音の編集への入り口を出す。
-  // 印は見た目だけのもので、/admin は Access が守る。サーバーには何も聞かない
-  let admin = false;
-  try { admin = localStorage.getItem('fieldrec-admin') === '1'; } catch { /* 読めなければ出さない */ }
   const place = words(r, 'place', r.place);
   const note = words(r, 'note', r.note);
   fill($('#detail'),
     el('div', { class: 'detail-top' },
       el('button', { class: 'back', onclick: close }, listOpen ? T.toList : T.toMap),
-      admin ? el('a', { class: 'admin-edit', href: `/admin/?edit=${encodeURIComponent(r.id)}` }, T.edit) : null),
+      ADMIN ? el('a', { class: 'admin-edit', href: `/admin/?edit=${encodeURIComponent(r.id)}` }, T.edit) : null),
     r.photos.length ? gallery(r.photos) : null,
     el('h2', {}, words(r, 'title', r.title)),
     // 主な音、続いてほかに聞こえる音。点と名前は折り返しで離さない
@@ -451,6 +452,9 @@ window.addEventListener('hashchange', () => {
 });
 
 // ---- 起動 ----
+
+// キャッシュに残った前の HTML には「録音を足す」が無い
+if (ADMIN && $('#admin-add')) $('#admin-add').hidden = false;
 
 async function load() {
   const get = (path) => fetch(path, { cache: 'no-cache' }).then((r) => {

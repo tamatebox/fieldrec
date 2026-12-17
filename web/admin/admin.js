@@ -1089,6 +1089,7 @@ function resetForm() {
   $('#files-hint').hidden = false;
   $('#waiting').hidden = true;
   $('#back').hidden = true;
+  $('#see-public').hidden = true;
   $('#submit').textContent = 'アップロード';
   showAudioName();
   renderMastering(null);
@@ -1376,6 +1377,10 @@ function renderRecord(r) {
 // 公開をやめる・戻す（「情報」のいちばん下）。一度でも MP3 ができた録音だけ
 function renderVisibility(r) {
   $('#visibility').hidden = !r.published;
+  // 公開ページに出ている録音だけ、公開ページでその録音を開く入り口を出す（/#<ID> で開く）。
+  // ここで出し分けるので、開いている間に処理が終わって公開されたときにも出る
+  $('#see-public').hidden = !isPublic(r);
+  $('#see-public').href = `/#${encodeURIComponent(r.id)}`;
   $('#visibility-text').textContent = r.hidden
     ? '公開をやめています。地図と一覧に出ず、MP3 と写真もアドレスから開けません。公開すると、今の MP3 と写真で戻ります'
     : '公開をやめると、地図と一覧から外し、MP3 と写真もアドレスから開けなくします。いつでも戻せます（Cloudflare のキャッシュに残った分は、しばらく見えることがあります）';
@@ -1929,7 +1934,7 @@ function route() {
     message(e.message, true);
     return;
   }
-  // 管理画面を開けた（Access のログインを通った）ブラウザに印を残す。公開ページは印があれば「編集」を出す
+  // 管理画面を開けた（Access のログインを通った）ブラウザに印を残す。公開ページは印があれば「録音を足す」と「編集」を出す
   try { localStorage.setItem('fieldrec-admin', '1'); } catch { /* 保存できないブラウザでは出さない */ }
   buildProfiles();
   buildSourceFilter();

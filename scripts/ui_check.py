@@ -31,9 +31,10 @@ def check(ok: bool, what: str) -> None:
         failures.append(what)
 
 
-# 言葉を替えるリンク（#lang）が地図の出典に重なっていないか。"hidden"（出していない）、"clear"、"overlap"
+# 右下の隅のリンク（#corner：言葉を替える、録音を足す）が地図の出典に重なっていないか。
+# "hidden"（出していない）、"clear"、"overlap"
 LANG_CLEAR = """() => {
-  const l = document.querySelector('#lang'), s = getComputedStyle(l);
+  const l = document.querySelector('#corner'), s = getComputedStyle(l);
   if (s.display === 'none' || s.visibility === 'hidden') return 'hidden';
   const a = l.getBoundingClientRect(), b = document.querySelector('.maplibregl-ctrl-attrib').getBoundingClientRect();
   return a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top ? 'clear' : 'overlap';
@@ -421,6 +422,13 @@ with sync_playwright() as p:
     pub.wait_for_selector("#detail:not([hidden]) .admin-edit")
     check(pub.get_attribute("#detail .admin-edit", "href") == f"/admin/?edit={rid}",
           "管理画面を開いたブラウザでは、公開ページの詳細に「編集」が出る")
+    check(pub.is_visible("#admin-add") and pub.get_attribute("#admin-add", "href") == "/admin/",
+          "管理画面を開いたブラウザでは、公開ページの隅に「録音を足す」が出る")
+    # 「録音を足す」で隅の帯が広がっても、パネルを開いた狭めの幅（861〜900px）で出典にかからない
+    pub.set_viewport_size({"width": 870, "height": 860})
+    check(pub.evaluate(LANG_CLEAR) == "clear" and pub.is_hidden("#admin-add") and pub.is_visible("#lang"),
+          "幅 870px でパネルを開いている間は「録音を足す」を隠し、言葉を替えるリンクは出典にかからない")
+    pub.set_viewport_size({"width": 1280, "height": 860})
 
     # 英語のページ：開いている録音のまま移り、文と名前と日付が英語になる。タグはそのまま
     check(pub.get_attribute("#lang", "href") == f"en/#{rid}", "言葉を替えるリンクは、開いている録音を渡す")
@@ -464,6 +472,19 @@ with sync_playwright() as p:
     pub.wait_for_function("document.querySelector('#form-title')?.textContent === '朝の森'")
     check(pub.url.endswith(f"/admin/#/edit/{rid}") and pub.inner_text("#form-title") == "朝の森",
           "公開ページの「編集」から、その録音の編集を開く")
+    check(pub.get_attribute(".top .to-public", "href") == "/", "管理画面のヘッダーから公開ページへ行ける")
+    check(pub.is_visible("#see-public") and pub.get_attribute("#see-public", "href") == f"/#{rid}",
+          "公開中の録音の編集には「公開ページで見る」が出る")
+    pub.click("#see-public")
+    pub.wait_for_selector("#detail:not([hidden]) audio")
+    check(pub.url.endswith(f"/#{rid}") and pub.inner_text("#detail h2") == "朝の森",
+          "「公開ページで見る」は、公開ページでその録音を開く")
+    # 地図の読み込みを途中で打ち切って移ると、取り消した読み込みが画面のエラーに出る
+    pub.wait_for_function("map?.isStyleLoaded()", timeout=30000)
+    pub.click("#admin-add")
+    pub.wait_for_selector("#main-source button")
+    check(pub.url.endswith("/admin/") and pub.inner_text(".tabs a.on").startswith("新しく足す")
+          and pub.is_hidden("#see-public"), "公開ページの「録音を足す」から、管理画面の「新しく足す」へ行く")
     pub.goto(f"{BASE}/admin/#/edit/20990101-abcdef")
     pub.wait_for_function("document.querySelector('#message').textContent.includes('見つかりません')")
     check(pub.url.endswith("#/published") and pub.is_visible("#view-published"), "無い録音の編集は、一覧へ回す")
@@ -521,6 +542,7 @@ with sync_playwright() as p:
     check(ok, "スマホの詳細は、開いたときに再生ボタンまで見え、選んだ点はシートに隠れない" + ("" if ok else f" {geo}"))
     mp.screenshot(path=str(SHOTS / "mobile-detail.png"))
     check(mp.locator("#detail .admin-edit").count() == 0, "管理画面を開いていないブラウザには「編集」を出さない")
+    check(mp.is_hidden("#admin-add"), "管理画面を開いていないブラウザには「録音を足す」を出さない")
 
     # 地図の点を押して開いたとき（地図だけの状態で、点が画面の下のほうにある）も、点はシートに隠れない。
     # 点を (95, 720) に置いてから押す（下の「一覧」のボタンと出典を避ける）
@@ -791,6 +813,7 @@ with sync_playwright() as p:
           "待ちの録音の「音」では、マスタリングの欄も試聴も保存のボタンも出さず、待ちだと出す")
     page.click("#tab-info-button")
     check(page.locator("#previews figure.saved").count() == 1, "編集のときに登録した写真が出る")
+    check(page.is_hidden("#see-public"), "まだ公開していない録音の編集には「公開ページで見る」を出さない")
     page.wait_for_function(f"!map.isMoving() && Math.abs(map.getCenter().lat - {KLAT}) < 0.01", timeout=30000)
     check(True, "編集を開くと、地図が録音の位置へ動く")
     page.set_input_files("input[name=audio]", str(x6_wav))
@@ -999,6 +1022,7 @@ with sync_playwright() as p:
           "rev が変わった後に公開をやめても、画面の rev は古いまま（保存のときにサーバーが断る）")
     check(page.inner_text("#visibility-toggle") == "公開する" and "非公開" in page.inner_text("#head-tags"),
           "公開をやめると、ボタンが「公開する」になり、見出しに「非公開」が出る")
+    check(page.is_hidden("#see-public"), "公開をやめると「公開ページで見る」を消す")
     page.click("#tab-sound-button")
     check(page.inner_text("#mp3-label") == "非公開の MP3" and page.is_visible("#mp3-field"),
           "公開をやめても、「音」で MP3 を聴ける")

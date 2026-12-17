@@ -77,7 +77,14 @@ button:disabled { opacity: .45; cursor: default; }
 button.primary { background: var(--fg); border-color: var(--fg); color: #fff; }
 button.quiet { border-color: transparent; background: none; color: var(--muted); }
 button.start { justify-self: start; }
-.back { justify-self: start; margin-bottom: 16px; color: var(--muted); text-decoration: none; font-size: 14px; }
+.back { color: var(--muted); text-decoration: none; font-size: 14px; }
+/* 編集の上の行：左に一覧へ戻る、右に公開ページで見る。どちらも出ていない（新しく足す）ときは場所を取らない */
+.form-top { display: flex; justify-content: space-between; gap: 16px; }
+.form-top:has(> :not([hidden])) { margin-bottom: 16px; }
+/* 公開ページへの入り口（ヘッダーの右端と、公開中の録音の編集） */
+.to-public { color: var(--muted); text-decoration: none; font-size: 14px; }
+.to-public:hover, .back:hover { color: var(--fg); }
+.top .to-public { margin: 0 0 12px auto; }
 
 /* 入力の誤りは、その欄のすぐ下に出す */
 .field-error { margin: 0; font-size: 14px; font-weight: 600; color: var(--danger); }
@@ -331,6 +338,9 @@ details.more[open] > summary::before { transform: rotate(90deg); }
 @media (max-width: 560px) {
   .top { gap: 0 16px; padding: 12px 16px 0; }
   .top h1 { width: 100%; margin-bottom: 2px; }
+  /* 狭い画面では見出しの行の右に置く（タブの行は 3 つで埋まる） */
+  .top { position: relative; }
+  .top .to-public { position: absolute; top: 14px; right: 16px; margin: 0; }
   main { padding: 16px 16px 0; }
   h2 { font-size: 22px; }
   .record-head { grid-template-columns: 88px 1fr; gap: 14px; }

@@ -16,11 +16,15 @@
     <a href="#/pending" data-view="pending">未公開<span class="count" id="count-pending"></span></a>
     <a href="#/published" data-view="published">公開中<span class="count" id="count-published"></span></a>
   </nav>
+  <a class="to-public" href="/">公開ページ</a>
 </header>
 <main>
   <section id="view-form" hidden>
   <form id="form" novalidate>
-    <a id="back" class="back" href="#/published" hidden>← 公開中へ</a>
+    <div class="form-top">
+      <a id="back" class="back" href="#/published" hidden>← 公開中へ</a>
+      <a id="see-public" class="to-public" hidden>公開ページで見る</a>
+    </div>
 
     <div id="new-head" class="new-head">
       <h2>録音を足す</h2>
