@@ -192,7 +192,7 @@ fn upload_master_publish_edit_delete() {
     let addr = serve(s, None);
     let c = Client { base: format!("http://{addr}"), agent: agent() };
 
-    // 静かなピンクノイズ（森の録音の代わり）と写真
+    // ピンクノイズ（森の録音の代わり。-29 LUFS 前後で、どの型でも上げ幅の上限 +15dB の中で目標に届く）と写真
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     let wav = src.join("ZOOM0001.WAV");
@@ -200,7 +200,7 @@ fn upload_master_publish_edit_delete() {
         "-f",
         "lavfi",
         "-i",
-        "anoisesrc=d=8:c=pink:a=0.08:r=48000",
+        "anoisesrc=d=8:c=pink:a=0.2:r=48000",
         "-ac",
         "2",
         "-c:a",
@@ -250,12 +250,12 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(rec["recommended"], "keep", "{rec}");
     // 受領書：使った型と値、測った値と、作った MP3 を測った値
     assert_eq!(rec["mastering"]["plan"]["profile"], "keep", "{rec}");
-    assert_eq!(rec["mastering"]["plan"]["target_lufs"], -20.0, "{rec}");
+    assert_eq!(rec["mastering"]["plan"]["target_lufs"], -23.0, "{rec}");
     assert!(rec["mastering"]["output"]["tp"].as_f64().unwrap() <= mastering::PEAK_MAX_DBTP, "{rec}");
     assert!((rec["duration"].as_f64().unwrap() - 8.0).abs() < 0.1, "{rec}");
     assert_eq!(rec["preview_audio"], format!("preview/audio/{id}.mp3?v=0"));
 
-    // 公開の一覧と MP3。「残す」は -20 LUFS 前後、真のピークは -1.0 dBTP 以下
+    // 公開の一覧と MP3。「残す」は -23 LUFS 前後、真のピークは -1.0 dBTP 以下
     wait_published(&public, &id);
     let index = read_index(&public);
     let f = &index["features"][0];
@@ -270,7 +270,7 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(f["properties"]["photos"][0]["thumb"], format!("photos/{id}-0-s.jpg"));
     let mp3 = public.join(format!("audio/{id}.mp3"));
     let loud = mastering::measure(&mp3, &[]).unwrap();
-    assert!((loud.i.unwrap() + 20.0).abs() < 1.5, "{loud:?}");
+    assert!((loud.i.unwrap() + 23.0).abs() < 1.5, "{loud:?}");
     assert!(loud.tp.unwrap() <= mastering::PEAK_MAX_DBTP, "{loud:?}");
     // 管理画面での試聴は、ブラウザにも Cloudflare にも残させない
     let res = c.agent.get(c.url(&format!("/admin/preview/audio/{id}.mp3"))).call().unwrap();
@@ -332,7 +332,7 @@ fn upload_master_publish_edit_delete() {
         Some(json!({"sources": ["geophony", "biophony"]})),
     );
     assert_eq!((status, &view["rev"], &view["status"]), (200, &json!(0), &json!("ready")), "{view}");
-    // 主な音を人にして種類に祭りを入れると、おすすめが「そろえる」（-16 LUFS 前後）になり、やり直す。
+    // 主な音を人にして種類に祭りを入れると、おすすめが「そろえる」（-18 LUFS 前後）になり、やり直す。
     // その間も前の MP3 で公開を続ける
     let (status, view) = c.json(
         "PATCH",
@@ -356,7 +356,7 @@ fn upload_master_publish_edit_delete() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
     assert_eq!(rec["mastering"]["plan"]["profile"], "even", "{rec}");
     let loud = mastering::measure(&mp3, &[]).unwrap();
-    assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
+    assert!((loud.i.unwrap() + 18.0).abs() < 1.5, "{loud:?}");
     let props = &read_index(&public)["features"][0]["properties"];
     assert_eq!(
         (&props["sources"], &props["details"]),
@@ -719,7 +719,7 @@ fn raw_is_the_original_as_recorded() {
         "aac",
         aac.to_str().unwrap(),
     ]);
-    // 素材が本当に 0 dBFS を超えているかは、サンプルのピークで見る（measure の tp は 0 dBFS より上を読めない）
+    // 素材が本当に 0 dBFS を超えているかは、サンプルのピークで見る（measure の tp は、サンプルの間の山も入れた真のピーク）
     let peak_aac = mastering::sample_peak(&aac).unwrap().unwrap();
     assert!(peak_aac > 0.0, "素材が 0 dBFS を超えていない: {peak_aac}");
     let orig_aac = mastering::measure(&aac, &[]).unwrap();
@@ -869,7 +869,7 @@ fn plan_own_master_and_downloads() {
         "-f",
         "lavfi",
         "-i",
-        "anoisesrc=d=8:c=pink:a=0.08:r=48000",
+        "anoisesrc=d=8:c=pink:a=0.2:r=48000",
         "-ac",
         "2",
         "-c:a",
@@ -896,7 +896,7 @@ fn plan_own_master_and_downloads() {
     assert_eq!((&rec["mastering"]["plan"]["profile"], &rec["recommended"]), (&json!("even"), &json!("keep")));
     wait_props(&public, &id, "raw_offset 1.0", |p| p["raw_offset"] == 1.0);
     let loud = mastering::measure(&mp3, &[]).unwrap();
-    assert!((loud.i.unwrap() + 16.0).abs() < 1.5, "{loud:?}");
+    assert!((loud.i.unwrap() + 18.0).abs() < 1.5, "{loud:?}");
     // 古い rev の画面からは保存できない。範囲外や、長すぎる切り方、まだ無い仕上げ版も断る
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 0, "plan": {}}))).0, 409);
     assert_eq!(c.json("PUT", &plan_url, Some(json!({"rev": 1, "plan": {"target_lufs": -5}}))).0, 400);

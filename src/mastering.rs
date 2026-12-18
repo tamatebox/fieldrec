@@ -188,7 +188,9 @@ pub fn parse_measure(stderr: &str) -> Result<Loudness, String> {
 pub fn measure(path: &Path, filters: &[String]) -> Result<Loudness, String> {
     let mut chain = filters.to_vec();
     chain.push("ebur128=framelog=quiet".into());
-    chain.push(format!("aresample={PEAK_RATE}:resampler=soxr"));
+    // 出力の形式を dbl に決めておく。決めないと aresample と astats の間が s16 になり、32bit float の原本の
+    // 0 dBFS を超える所が 0 dBFS で切られて、真のピークを低く測る（実録音で +30 dBFS が 0.0 になった）
+    chain.push(format!("aresample={PEAK_RATE}:resampler=soxr,aformat=sample_fmts=dbl"));
     chain.push("astats=measure_perchannel=none:measure_overall=Peak_level+Number_of_samples".into());
     let mut cmd = low_priority("ffmpeg");
     cmd.args(["-hide_banner", "-nostdin", "-nostats", "-i"]).arg(path).args([
@@ -471,15 +473,15 @@ mod tests {
     fn gain_is_capped() {
         let p = keep(Overrides::default());
         let m = |i: f64, tp: f64| Loudness { i: Some(i), tp: Some(tp), ..Default::default() };
-        // 目標 -20：-30 なら +10。ピーク -5 なら、リミッターは -5+10-(-1.5) = 6.5 dB 削る見込み
-        assert_eq!(compute_gain(&m(-30.0, -5.0), &p), (10.0, 6.5));
-        assert_eq!(compute_gain(&m(-60.0, -30.0), &p).0, 24.0);
-        assert_eq!(compute_gain(&m(-5.0, 0.0), &p), (-15.0, 0.0));
+        // 目標 -23：-33 なら +10。ピーク -5 なら、リミッターは -5+10-(-1.5) = 6.5 dB 削る見込み
+        assert_eq!(compute_gain(&m(-33.0, -5.0), &p), (10.0, 6.5));
+        assert_eq!(compute_gain(&m(-60.0, -30.0), &p).0, 15.0);
+        assert_eq!(compute_gain(&m(-5.0, 0.0), &p), (-18.0, 0.0));
         // 削ってよい量が 0 なら、リニアで届くところ（天井 - ピーク）まで
         let linear = keep(Overrides { max_limit_db: Some(0.0), ..Default::default() });
-        assert_eq!(compute_gain(&m(-30.0, -5.0), &linear), (3.5, 0.0));
+        assert_eq!(compute_gain(&m(-33.0, -5.0), &linear), (3.5, 0.0));
         let some = keep(Overrides { max_limit_db: Some(4.0), ..Default::default() });
-        assert_eq!(compute_gain(&m(-30.0, -5.0), &some), (7.5, 4.0));
+        assert_eq!(compute_gain(&m(-33.0, -5.0), &some), (7.5, 4.0));
     }
 
     #[test]
@@ -500,6 +502,29 @@ mod tests {
         // 短い録音にはフェードを付けない。補正が無ければ後ろの volume も無い
         let short = render_chain(&keep(Overrides::default()), &pr, 3.0, 0.0, 0.0);
         assert!(!short.contains("afade") && short.matches("volume=").count() == 1, "{short}");
+    }
+
+    /// 32bit float の原本の 0 dBFS を超えるピークを、切らずに測る（ffmpeg が無ければ飛ばす）
+    #[test]
+    fn measure_keeps_float_peaks_above_full_scale() {
+        if which("ffmpeg").is_none() {
+            eprintln!("ffmpeg が無いので飛ばす");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("loud.wav");
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=1000:sample_rate=48000:duration=3")
+            .args(["-af", "volume=12dB", "-c:a", "pcm_f32le"])
+            .arg(&wav)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // sine の振幅は 1/8（-18 dBFS）なので、+12 dB で -6 dBFS。さらに volume で +12 dB 上げて +6 dBFS
+        let m = measure(&wav, &["volume=12dB".into()]).unwrap();
+        let tp = m.tp.unwrap();
+        assert!((tp - 6.0).abs() < 0.5, "真のピーク {tp}");
     }
 
     #[test]

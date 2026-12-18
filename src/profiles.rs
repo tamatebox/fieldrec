@@ -46,13 +46,14 @@ pub const RECEIVED: &str = "radio";
 
 /// 並び順もこの順。
 pub static PROFILES: &[Profile] = &[
-    // 静けさと音量の変化を残す：圧縮なし、目標は低め
+    // 静けさと音量の変化を残す：圧縮なし、目標は放送の基準（EBU R128）と同じ -23。
+    // 上げ幅は +15dB まで（静かな録音のノイズを持ち上げすぎない。2026-12-18 に聴いて決めた）
     Profile {
         key: KEEP,
         label: "音量の変化を残す",
         preset: Preset {
-            target_lufs: -20.0,
-            max_gain_db: 24.0,
+            target_lufs: -23.0,
+            max_gain_db: 15.0,
             highpass_hz: 60,
             lowpass_hz: 0,
             comp: None,
@@ -65,8 +66,8 @@ pub static PROFILES: &[Profile] = &[
         key: EVEN,
         label: "音量をそろえる",
         preset: Preset {
-            target_lufs: -16.0,
-            max_gain_db: 24.0,
+            target_lufs: -18.0,
+            max_gain_db: 15.0,
             highpass_hz: 30,
             lowpass_hz: 0,
             comp: Some(Comp { threshold_db: -20.0, ratio: 2.0 }),
@@ -79,8 +80,8 @@ pub static PROFILES: &[Profile] = &[
         key: RECEIVED,
         label: "受信音",
         preset: Preset {
-            target_lufs: -16.0,
-            max_gain_db: 24.0,
+            target_lufs: -18.0,
+            max_gain_db: 15.0,
             highpass_hz: 80,
             lowpass_hz: 12000,
             comp: Some(Comp { threshold_db: -22.0, ratio: 3.0 }),
