@@ -1,4 +1,5 @@
-# 依存の新しい版を毎週見て PR を出す。CI（fmt・clippy・test・cargo audit）が通ったものを入れる
+# 依存の新しい版を毎週見て PR を出す。CI（fmt・clippy・test・イメージの
+# ビルド・cargo audit）が通ったものを入れる。Cargo の patch だけは自動で入る（dependabot-auto-merge.yml）
 version: 2
 updates:
   # Rust の依存。patch と minor をそれぞれ 1 つの PR にまとめる（major は 1 つずつ）。
@@ -11,6 +12,10 @@ updates:
       day: monday
       time: "06:00"
       timezone: Asia/Tokyo
+    # patch は自動で main に入り、毎週のイメージで使われる。出たばかりの版に問題があれば、その間に取り下げられる
+    # ように、7 日たってから PR にする（脆弱性の直しの PR は待たない）
+    cooldown:
+      semver-patch-days: 7
     groups:
       cargo-patch:
         update-types: [patch]

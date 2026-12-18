@@ -48,6 +48,27 @@ jobs:
       - name: cargo test
         run: cargo test --all-targets
 
+  # 本番と同じ amd64 の Alpine でビルドできるかを、入れる前に見る（check は Ubuntu なので、musl だけで落ちる
+  # 依存に気づけない）。main に入った後は release.yml が作る
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          # release.yml が main で作ったキャッシュを読むだけ（書かない）
+          cache-from: type=gha
+
   audit:
     name: cargo audit
     runs-on: ubuntu-latest

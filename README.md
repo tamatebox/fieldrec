@@ -209,7 +209,13 @@ ffmpeg と ffprobe が要る。データは `./data` に入る。
 
 セキュリティの直しは、イメージを作り直して入れ替えれば届く。データ（DB・原本・公開ファイル）はコンテナの外にあるので、入れ替えても消えない。
 
-- 気づく：Dependabot（`.github/dependabot.yml`）が毎週、Cargo の依存・GitHub Actions・Dockerfile の元イメージの新しい版を PR にする。CI は毎週 `cargo audit` だけも回し、依存に脆弱性が見つかると失敗して知らせる
+- 気づく：Dependabot（`.github/dependabot.yml`）が毎週、Cargo の依存・GitHub Actions・Dockerfile の元イメージの新しい版を PR にする。Cargo の patch の更新だけは、出てから 7 日たった版を PR にし、CI が通ると自動で main に入り（`.github/workflows/dependabot-auto-merge.yml`）、次の毎週の作り直しで `latest` に入る。ほかは人が見て入れる。CI は毎週 `cargo audit` だけも回し、依存に脆弱性が見つかると失敗して知らせる
+  - 自動で入れるには、GitHub の設定が 2 つ要る：「Allow auto-merge」と、main の必須のチェック（`cargo test + clippy + fmt`・`docker build`・`cargo audit`。「Require branches to be up to date before merging」も入れる）。片方でも無ければ、自動では入らない。必須のチェックを先に入れ、「Allow auto-merge」は最後に入れる
+  - 必須のチェックを入れると、main への直接の push も止まる。持ち主は ruleset の bypass に入れておく。main が先に進んで PR が古くなると、PR を更新するまで自動では入らない
+  - 7 日待つのは、Dependabot が名前を挙げた crate だけ。それに引かれて上がる間接の依存（minor や major のこともある）と、脆弱性の直しの PR は待たない
+  - 自動マージを待っている PR に自分でコミットを足すと、それも CI が通れば自動で入る
+  - 自動で入った後の main では CI は動かない（GitHub Actions の権限でしたマージは、ほかのワークフローを起こさない）。最新の main に重ねた形で確かめてから入るので、中身は確かめたものと同じ
+  - 管理画面のログイン（Cloudflare Access の鍵を HTTPS で取る所）は、CI では本物につないでいない
 - 作り直す：`release.yml` は毎週（日本時間の月曜 3 時台）main からイメージを作り直し、`latest` と `weekly-<日付>`（例：`weekly-20261207`）を上げる。元イメージを取り直す。実行の段では Alpine のパッケージをすべて上げてから ffmpeg を入れ、その段はキャッシュを使わないので、コードが同じでも Alpine（OpenSSL など元イメージに入っているものも）と ffmpeg の直しが入る。`latest` は main の今の形になるので、main にはいつ出してもよいものだけを入れる
 - 入れる：サーバーの側で週に 1 回 `latest` を pull して作り直す（`/healthz` を見て、だめなら前のイメージに戻す）。横の cloudflared も同じ
 - Alpine の版は Dockerfile で固定している（今は 3.25）。ffmpeg は Alpine の community にあり、community の直しは版ごとに決まった日に終わる（3.24 は 2026-11-01、3.25 は 2027-05-01。`https://alpinelinux.org/releases.json` の `eol_date`）。次の版は 6 月と 12 月の初めごろに出るので、前の版の直しが終わってから 1 か月ほど直しの無い間がある。新しい版が出たら早めに上げる。上げると ffmpeg の版も変わり、マスタリングの音が変わりうる。CI は Ubuntu の ffmpeg で試すので、Alpine の ffmpeg は通っていない。手元でイメージを作り、e2e を通し、実録音の MP3 を前の版と比べ、違いが出たら聴き比べてから入れる
@@ -228,7 +234,7 @@ cargo test                     # e2e と真のピークを測るテストは ffm
 scripts/ui-check.sh <保存先>   # 画面の通しの確認（Python の playwright と Chromium、ネットワーク）
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`）は、main への push と pull request で fmt・clippy・test（ffmpeg を入れて e2e も）と `cargo audit` を回す。毎週の定期では `cargo audit` だけを回す。画面の確認は手元だけ。
+GitHub Actions（`.github/workflows/ci.yml`）は、main への push と pull request で fmt・clippy・test（ffmpeg を入れて e2e も）と `cargo audit` を回す。pull request では amd64 のイメージも作ってみる（上げない）。毎週の定期では `cargo audit` だけを回す。画面の確認は手元だけ。
 
 `tests/e2e.rs` は、実際にサーバーを起動して、分割アップロード（間違った offset と再開を含む）→ マスタリング（「残す」は -23 LUFS、「そろえる」は -18 LUFS 前後、真のピーク -1.0 dBTP 以下）→ 公開の JSON → 編集（分類を直しておすすめの型が変わるときだけやり直し、その間も公開を続ける）→ 削除までを通す。ほかに次も確かめる：
 - 8kHz の素材の真のピーク

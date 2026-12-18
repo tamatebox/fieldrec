@@ -1,0 +1,41 @@
+name: Dependabot auto-merge
+
+# Cargo の patch の更新だけ、CI の必須のチェックが通ったら自動で main に入れる。minor・major と、
+# GitHub Actions・Dockerfile の元イメージ（ffmpeg の版が変わりうる）は、今までどおり人が見て入れる。
+# 要る設定（README「更新」）：リポジトリの「Allow auto-merge」と、main の必須のチェック
+on: pull_request
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: enable auto-merge
+    runs-on: ubuntu-latest
+    # この workflow は PR の側の版で動く。Actions の更新の PR でも動かすと、下の fetch-metadata の新しい版が、
+    # 誰も見ないうちに書ける権限で動いてしまうので、Cargo の PR（ブランチの名前で見分ける）だけにする
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.head_ref, 'dependabot/cargo/')
+    steps:
+      # main に書ける権限で動くので、版はコミットで固定する。Dependabot の PR か、
+      # 最初のコミットに署名があるかは、この Action が見る（後から人が足したコミットは見ない）
+      - name: Read what Dependabot updates
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      # gh pr merge --auto は、必須のチェックが無いと CI を待たずにその場でマージする。ここで使う API は
+      # そのとき失敗するので、設定が外れていても、確かめていないものは入らない
+      - name: Enable auto-merge
+        if: steps.meta.outputs.package-ecosystem == 'cargo' && steps.meta.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_ID: ${{ github.event.pull_request.node_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # shellcheck disable=SC2016 # $id と $head は GraphQL の変数
+          gh api graphql -f id="$PR_ID" -f head="$HEAD_SHA" -f query='
+            mutation($id: ID!, $head: GitObjectID!) {
+              enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $head, mergeMethod: SQUASH}) {
+                pullRequest { autoMergeRequest { enabledAt } }
+              }
+            }'
