@@ -719,7 +719,7 @@ fn raw_is_the_original_as_recorded() {
         "aac",
         aac.to_str().unwrap(),
     ]);
-    // 素材が本当に 0 dBFS を超えているかは、サンプルのピークで見る（measure の tp は 0 dBFS より上を読めない）
+    // 素材が本当に 0 dBFS を超えているかは、サンプルのピークで見る（measure の tp は、サンプルの間の山も入れた真のピーク）
     let peak_aac = mastering::sample_peak(&aac).unwrap().unwrap();
     assert!(peak_aac > 0.0, "素材が 0 dBFS を超えていない: {peak_aac}");
     let orig_aac = mastering::measure(&aac, &[]).unwrap();

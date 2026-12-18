@@ -224,7 +224,7 @@ ffmpeg と ffprobe が要る。データは `./data` に入る。
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                     # e2e は ffmpeg が要る。JWT の確認は openssl が無いと飛ばす
+cargo test                     # e2e と真のピークを測るテストは ffmpeg が、JWT の確認は openssl が無いと飛ばす
 scripts/ui-check.sh <保存先>   # 画面の通しの確認（Python の playwright と Chromium、ネットワーク）
 ```
 

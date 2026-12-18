@@ -47,7 +47,8 @@ A deployment's own details (owner, hosts, paths, tickets) live in a gitignored `
 ## Commands
 
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (the e2e tests
-  need ffmpeg and ffprobe; the JWT test needs openssl and is skipped without it)
+  need ffmpeg and ffprobe, one unit test in `src/mastering.rs` needs ffmpeg, the JWT test needs
+  openssl; each is skipped without its tool)
 - Screens: `scripts/ui-check.sh <dir for screenshots>` (Python playwright with Chromium, network)
 - Local run: `FIELDREC_DEV_NO_AUTH=1 FIELDREC_SERVE_PUBLIC=1 cargo run`, then `/admin/` and `/`
   on 127.0.0.1:8080. Data goes to `./data` (gitignored)
