@@ -737,10 +737,10 @@ with sync_playwright() as p:
     info = page.text_content("#mastering-record") or ""
     check("入力" in info and "出力" in info and "dBTP" in info and "出力" in page.inner_text("#record-sum"),
           "マスタリングの記録（入力・ゲイン・出力）があり、たたんだ見出しの横に要約が出る")
-    check(page.inner_text("#plan-sum").startswith("おすすめ（音量の変化を残す）・-20 LUFS"),
+    check(page.inner_text("#plan-sum").startswith("おすすめ（音量の変化を残す）・-23 LUFS"),
           f"たたんだ「詳しい設定」の横に、使う型と値が出る（{page.inner_text('#plan-sum')}）")
     page.click("#plan-more summary")
-    check("既定 -20" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""), "空欄の既定の値を出す")
+    check("既定 -23" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""), "空欄の既定の値を出す")
     check(page.is_checked("input[name=profile][value='']")
           and page.locator("#profiles .recommended:visible").count() == 1
           and page.is_visible("#profiles .recommended[data-key=keep]"),
@@ -796,7 +796,7 @@ with sync_playwright() as p:
     check(page.is_enabled("#play-cut-start"), "「原本の今の位置を入れる」で長さが入ると、また押せる")
     mp3_before = page.get_attribute("#mp3-audio", "src")
     page.check("input[name=profile][value=even]")
-    check("既定 -16" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""),
+    check("既定 -18" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""),
           "型を替えると、空欄の既定の値も替わる")
     page.screenshot(path=str(SHOTS / "admin-profiles.png"), full_page=True)
     page.fill("input[name=trim_start]", "1")
@@ -837,7 +837,7 @@ with sync_playwright() as p:
           "「音」を直しかけで情報を保存すると確かめ、やめれば値は残る")
     page.get_by_role("button", name="既定に戻す").click()
     check(page.is_checked("input[name=profile][value='']") and page.input_value("input[name=trim_start]") == ""
-          and "既定 -20" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""),
+          and "既定 -23" in (page.get_attribute("input[name=target_lufs]", "placeholder") or ""),
           "既定に戻すと、型は「おすすめに従う」に、欄は空になる")
     check(page.is_disabled("#play-cut-start") and page.is_disabled("#play-cut-end"),
           "既定に戻すと、「切る部分を聴く」は押せない")
