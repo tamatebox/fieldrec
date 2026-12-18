@@ -83,7 +83,10 @@ body:has(.maplibregl-compact-show) :is(.corner, body > .lang) { visibility: hidd
 #detail { padding: 12px 16px 20px; display: grid; gap: 12px; }
 #detail h2 { margin: 0; font-size: 20px; line-height: 1.35; }
 .back { justify-self: start; border: 0; background: none; padding: 4px 0; color: var(--muted); font-size: 14px; }
-.detail-top { display: flex; justify-content: space-between; align-items: center; }
+.detail-top { display: flex; align-items: center; gap: 12px; }
+/* 「編集」と、地図へ戻る ×。一覧へ戻るボタンが無いとき（地図の点から開いたとき）も右に寄せる */
+.detail-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.detail-top .close { padding: 2px 0 4px 8px; }
 .admin-edit { font-size: 13px; color: var(--muted); padding: 4px 10px; border: 1px solid rgba(31, 35, 40, .2); border-radius: 999px; text-decoration: none; }
 .gallery { margin: 0 -16px; display: grid; gap: 6px; }
 .gallery .photo { width: 100%; height: auto; max-height: 50vh; object-fit: cover; display: block; background: #ddd; }
@@ -104,6 +107,30 @@ body:has(.maplibregl-compact-show) :is(.corner, body > .lang) { visibility: hidd
 .tags button { border: 0; background: none; padding: 0; color: #0969da; font-size: 14px; }
 .note { margin: 0; white-space: pre-wrap; line-height: 1.7; font-size: 15px; }
 
+/* 下の小さなプレーヤー。鳴っている途中で詳細を閉じても、ここで鳴り続ける。
+   地図の下の真ん中に置く（左下の出典より上）。パネルを開いている間は、パネルの左の地図のうち、
+   左下の拡大・縮小のボタン（幅 48px ほど）を除いた所の真ん中（タブレットの幅でボタンにかからないように） */
+.dock {
+  position: fixed; left: 50%; bottom: calc(32px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  width: min(360px, calc(100% - 24px)); display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 8px;
+  background: var(--panel); border-radius: 999px; box-shadow: 0 2px 10px rgba(0, 0, 0, .18);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+.panel-open .dock {
+  left: calc((100% - var(--panel-w) + 24px) / 2); width: min(360px, calc(100% - var(--panel-w) - 84px));
+}
+.dock audio { display: none; } /* 隠しても鳴る */
+.dock-play {
+  flex: none; width: 32px; height: 32px; border: 0; border-radius: 50%; background: var(--fg); color: #fff;
+  font-size: 12px; line-height: 1; padding: 0;
+}
+.dock-title {
+  flex: 1; min-width: 0; border: 0; background: none; padding: 4px 0; text-align: left; font-size: 14px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dock-time { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.dock .close { padding: 0 8px 2px 4px; }
+
 /* 点に乗せたときの小さな表示 */
 .peek .maplibregl-popup-content {
   padding: 0; border-radius: 10px; overflow: hidden; box-shadow: 0 2px 10px rgba(0, 0, 0, .2);
@@ -123,6 +150,11 @@ body:has(.maplibregl-compact-show) :is(.corner, body > .lang) { visibility: hidd
   }
   #panel { top: auto; left: 0; right: 0; bottom: 0; width: auto; height: 46vh; border-radius: 14px 14px 0 0; }
   .panel-open #map { bottom: calc(46vh - 14px); }
+  /* プレーヤーは画面の幅いっぱいに近く。出典の ⓘ と右下のリンクより上に置き、「一覧」のボタンはその上へ上げる。
+     シートを開いている間は、シートの上（出典より上）に出す */
+  .dock, .panel-open .dock { left: 50%; width: calc(100% - 24px); bottom: calc(44px + env(safe-area-inset-bottom)); }
+  .panel-open .dock { bottom: calc(46vh + 34px); }
+  .dock-open .list-toggle { bottom: calc(100px + env(safe-area-inset-bottom)); }
   .maplibregl-ctrl-bottom-left .maplibregl-ctrl-group { display: none; } /* 指で拡大できる */
   .gallery .photo { max-height: 32vh; }
   /* 詳細は、タイトルと再生を写真より先に出す（写真の枚数・画面の高さ・タイトルの長さによらず、

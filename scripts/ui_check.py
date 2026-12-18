@@ -35,6 +35,15 @@ def check(ok: bool, what: str) -> None:
         failures.append(what)
 
 
+# 下のプレーヤー（#dock）が、sel のどれか（見えているもの）に重なっているか。
+# 見えているかは計算したスタイルと幅で見る（position: fixed の要素は offsetParent が null なので使えない。
+# 祖先が display: none なら幅が 0 になる）
+DOCK_OVERLAP = """(sel) => { const d = document.querySelector('#dock').getBoundingClientRect();
+  return [...document.querySelectorAll(sel)].filter((e) => {
+    const s = getComputedStyle(e); return s.display !== 'none' && s.visibility !== 'hidden'; }).some((e) => {
+    const r = e.getBoundingClientRect();
+    return r.width && r.left < d.right && d.left < r.right && r.top < d.bottom && d.top < r.bottom; }); }"""
+
 # 右下の隅のリンク（#corner：言葉を替える、録音を足す）が地図の出典に重なっていないか。
 # "hidden"（出していない）、"clear"、"overlap"
 LANG_CLEAR = """() => {
@@ -494,8 +503,9 @@ with sync_playwright() as p:
     check("環境" in detail and "森" in detail and "夜明け" in detail and "オオルリ" in detail,
           "詳細に共通の項目と分類の項目が出る")
     check("生きもの・自然現象" in "".join(pub.inner_text("#detail .meta").split()), "詳細に主な音とほかに聞こえる音が出る")
-    pub.get_by_role("button", name="← 地図へ").click()
-    check(pub.is_hidden("#panel"), "詳細を閉じると地図だけに戻る")
+    check(pub.locator("#detail .back").count() == 0, "地図の点から開いた詳細には、一覧へ戻るボタンを出さない")
+    pub.get_by_role("button", name="地図へ戻る").click()
+    check(pub.is_hidden("#panel"), "詳細の × で地図だけに戻る")
 
     # 一覧から開く
     pub.click("#list-toggle")
@@ -541,9 +551,36 @@ with sync_playwright() as p:
                           timeout=15000)
     quick = pub.evaluate("document.querySelector('#detail audio').currentTime")
     check(t - 0.02 <= quick < t + 2, f"読み込みの間に続けて替えても、同じ場面から鳴る（{t:.2f} → {quick:.2f} 秒）")
-    pub.evaluate("document.querySelector('#detail audio').pause()")
+    # 鳴らしたまま詳細を閉じても止めず、下の小さなプレーヤーで鳴り続ける
     pub.get_by_role("button", name="← 一覧へ").click()
     check(pub.is_visible("#panel-list"), "一覧から開いた詳細を閉じると一覧に戻る")
+    dock_audio = "document.querySelector('#dock audio')"
+    check(pub.is_visible("#dock") and pub.inner_text("#dock .dock-title") == "朝の森"
+          and pub.evaluate(f"!{dock_audio}.paused"), "鳴らしたまま一覧へ戻ると、下のプレーヤーで鳴り続ける")
+    pub.click("#list-close")
+    pub.wait_for_timeout(500)
+    check(pub.is_hidden("#panel") and pub.is_visible("#dock") and pub.evaluate(f"!{dock_audio}.paused"),
+          "一覧も閉じて地図だけにしても鳴り続ける")
+    pub.screenshot(path=str(SHOTS / "public-dock.png"))
+    pub.click("#dock .dock-title")
+    pub.wait_for_selector("#detail:not([hidden]) audio")
+    check(pub.is_hidden("#dock") and pub.evaluate("!document.querySelector('#detail audio').paused")
+          and pub.get_attribute("#detail audio", "src").split("#")[0].endswith(".raw.mp3")
+          and pub.evaluate(versions) == [["Edited", "false"], ["Original", "true"]],
+          "プレーヤーのタイトルを押すと、鳴らしたままその録音の詳細に戻る（Original のまま）")
+    pub.get_by_role("button", name="地図へ戻る").click()
+    check(pub.is_hidden("#panel") and pub.is_visible("#dock") and pub.evaluate(f"!{dock_audio}.paused"),
+          "詳細の × で地図に戻っても鳴り続ける")
+    pub.click("#dock .dock-play")
+    pub.wait_for_function(f"{dock_audio}.paused")
+    check(pub.get_attribute("#dock .dock-play", "aria-label") == "再生", "プレーヤーで一時停止できる")
+    pub.click("#dock .dock-stop")
+    check(pub.is_hidden("#dock") and pub.locator("audio").count() == 0, "プレーヤーの × で止めて消える")
+    # 鳴らしていない詳細を閉じても、プレーヤーは出ない
+    pub.click("#list-toggle")
+    pub.click(".card")
+    pub.get_by_role("button", name="← 一覧へ").click()
+    check(pub.is_hidden("#dock"), "鳴らしていない詳細を閉じても、プレーヤーは出ない")
     pub.click(".card")
     pub.get_by_role("button", name="#タイ").click()
     check("#タイ" in pub.inner_text("#filters"), "タグで絞り込める")
@@ -631,6 +668,15 @@ with sync_playwright() as p:
     tp.click("#list-toggle")
     tp.wait_for_selector(".card")
     check(tp.evaluate(LANG_CLEAR) == "hidden", "タブレットの幅で一覧を開くと、言葉を替えるリンクは出さない")
+    # 鳴らしたまま一覧へ戻ると、プレーヤーはパネルの左に出て、地図の拡大・縮小のボタンと出典に重ならない
+    tp.click(".card")
+    tp.wait_for_selector("#detail:not([hidden]) audio")
+    tp.evaluate("(() => { const a = document.querySelector('#detail audio'); a.muted = true; return a.play(); })()")
+    tp.get_by_role("button", name="← 一覧へ").click()
+    tp.wait_for_selector("#dock", state="visible")
+    check(not tp.evaluate(DOCK_OVERLAP, ".maplibregl-ctrl-group, .maplibregl-ctrl-attrib, #panel"),
+          "タブレットの幅で一覧を開いている間も、プレーヤーは拡大・縮小のボタン・出典・パネルに重ならない")
+    tp.screenshot(path=str(SHOTS / "tablet-dock.png"))
     t.close()
 
     # ---- スマホの幅 ----
@@ -678,7 +724,32 @@ with sync_playwright() as p:
     # 地図の点を押して開いたとき（地図だけの状態で、点が画面の下のほうにある）も、点はシートに隠れない。
     # 点を (95, 720) に置いてから押す（下の「一覧」のボタンと出典を避ける）
     lonlat = mp.evaluate("(() => { const r = byId.get(selected); return [r.lon, r.lat]; })()")
-    mp.click("#detail .back")
+    # スマホでも、鳴らしたまま詳細の × で地図へ戻ると、下のプレーヤーで鳴り続ける。
+    # プレーヤーは「一覧」のボタン・右下のリンク・シートに重ならない
+    mp.evaluate("(() => { const a = document.querySelector('#detail audio'); a.muted = true; return a.play(); })()")
+    mp.get_by_role("button", name="地図へ戻る").click()
+    mp.wait_for_selector("#panel", state="hidden")
+    mp.wait_for_timeout(5500)  # 地図の大きさが戻り、出典がたたまれるまで
+    overlap = DOCK_OVERLAP
+    check(mp.is_visible("#dock") and mp.evaluate("!document.querySelector('#dock audio').paused")
+          and not mp.evaluate(overlap, "#list-toggle, .corner, .maplibregl-ctrl-attrib"),
+          "スマホでも地図へ戻って鳴り続け、プレーヤーは「一覧」・右下のリンク・出典に重ならない")
+    mp.screenshot(path=str(SHOTS / "mobile-dock.png"))
+    # 出典を広げても（ⓘ を押す）、プレーヤーにかからない
+    mp.click(".maplibregl-ctrl-attrib-button")
+    mp.wait_for_selector(".maplibregl-compact-show")
+    check(not mp.evaluate(overlap, ".maplibregl-ctrl-attrib"), "スマホで出典を広げても、プレーヤーに重ならない")
+    mp.screenshot(path=str(SHOTS / "mobile-dock-attrib.png"))
+    mp.click(".maplibregl-ctrl-attrib-button")
+    mp.click("#list-toggle")
+    mp.wait_for_selector(".card")
+    mp.wait_for_timeout(500)
+    check(mp.evaluate("""() => document.querySelector('#dock').getBoundingClientRect().bottom
+                               <= document.querySelector('#panel').getBoundingClientRect().top""")
+          and not mp.evaluate(overlap, ".maplibregl-ctrl-attrib"),
+          "スマホで一覧を開いても、プレーヤーはシートと出典に重ならない")
+    mp.screenshot(path=str(SHOTS / "mobile-dock-list.png"))
+    mp.click("#dock .dock-stop")
     mp.click("#list-close")
     mp.wait_for_selector("#panel", state="hidden")
     # シートを閉じると地図が画面の高さに戻る（大きさが変わるのは少し後）。戻ってから点を動かす
