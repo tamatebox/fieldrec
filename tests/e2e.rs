@@ -552,6 +552,48 @@ fn audio_and_photos_in_either_order() {
         (meta["audio_file"].as_str(), meta["photos"].as_array().unwrap().len()),
         (Some("audio.wav"), 2)
     );
+
+    // 写真を 1 枚だけ消す：公開のファイルと一覧と meta.json から外れ、原本は残る
+    let feature_photos = || {
+        let index = read_index(&public);
+        let f = index["features"].as_array().unwrap().iter().find(|f| f["properties"]["id"] == b.as_str());
+        f.unwrap()["properties"]["photos"].clone()
+    };
+    let unlisted = originals.join("_unlisted");
+    let rels = |n: u32| [format!("photos/{b}-{n}.jpg"), format!("photos/{b}-{n}-s.jpg")];
+    let (status, view) = c.json("DELETE", &bt("/photos/1"), None);
+    assert_eq!((status, view["photos"].as_array().unwrap().len()), (200, 1), "{view}");
+    assert_eq!(view["photos"][0]["position"], 0);
+    for rel in rels(1) {
+        assert!(!public.join(&rel).exists(), "{rel}");
+        assert_eq!(c.json("GET", &format!("/{rel}"), None).0, 404, "{rel}");
+    }
+    assert!(rels(0).iter().all(|rel| public.join(rel).exists()));
+    assert_eq!(feature_photos().as_array().unwrap().len(), 1);
+    let original = originals.join(&b).join("photo-1.heic");
+    assert_eq!(std::fs::read(&original).unwrap(), std::fs::read(&jpg).unwrap());
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(originals.join(&b).join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["photos"].as_array().unwrap().len(), 1);
+    // もう無い写真と、無い録音は 404
+    assert_eq!(c.json("DELETE", &bt("/photos/1"), None).0, 404);
+    assert_eq!(c.json("DELETE", "/admin/api/recordings/20261203-000000/photos/0", None).0, 404);
+    // 消した番号は、拡張子が違っても使い回さない（公開のアドレスが前の写真と同じにならないように）
+    let mut other = photo(0x70);
+    other["original"]["name"] = json!("IMG_70.JPG");
+    let (status, view) = c.json("POST", &bt("/photos"), Some(json!({"photos": [other]})));
+    assert_eq!((status, &view["photos"][1]["position"]), (200, &json!(2)), "{view}");
+    // 公開をやめた録音でも消せる。戻しても出てこない
+    assert_eq!(c.json("PUT", &bt("/visibility"), Some(json!({"hidden": true}))).0, 200);
+    assert!(rels(2).iter().all(|rel| unlisted.join(rel).exists()));
+    assert_eq!(c.json("DELETE", &bt("/photos/2"), None).0, 200);
+    assert!(rels(2).iter().all(|rel| !unlisted.join(rel).exists() && !public.join(rel).exists()));
+    assert_eq!(c.json("PUT", &bt("/visibility"), Some(json!({"hidden": false}))).0, 200);
+    assert_eq!(feature_photos().as_array().unwrap().len(), 1);
+    // 最後の 1 枚も消せる
+    let (status, view) = c.json("DELETE", &bt("/photos/0"), None);
+    assert_eq!((status, &view["photos"], &view["status"]), (200, &json!([]), &json!("ready")), "{view}");
+    assert_eq!(feature_photos(), json!([]));
 }
 
 /// 4 チャンネルの録音（レコーダーの内蔵マイク＋外部入力など）は、ステレオにまとめて公開する。

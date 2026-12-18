@@ -1,5 +1,6 @@
 """画面の通しの確認：管理画面でアップロード（タグの札と候補、英訳を頼む文と貼った英訳を含む） → 公開ページの地球儀・詳細・
 絞り込み・編集への入り口・英語のページ → スマホの幅 → 編集で聴く・マスタリングの上書き → 写真が先・音声が先の登録
+・登録した写真を消す
 → 一覧の検索と絞り込み（英語なし）・切る候補 → 英語の無い録音の英語のページ。
 
 scripts/ui-check.sh から呼ぶ。引数：サーバーの URL、素材のディレクトリ、スクリーンショットの置き場所。
@@ -12,8 +13,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 BASE, WORK, SHOTS = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
@@ -42,14 +46,24 @@ LANG_CLEAR = """() => {
 
 
 def watch(page, name: str) -> None:
-    page.on("console", lambda m: m.type == "error" and errors.append(f"{name} console: {m.text}"))
+    # 地図の移動やページの移動で取り消された読み込み（ERR_ABORTED）は失敗ではない。取り消されると
+    # MapLibre もコンソールに「Failed to fetch (0): <URL>」と出すので、同じ URL の分は数えない
+    aborted: set[str] = set()
+
+    def on_console(m) -> None:
+        url = re.search(r"Failed to fetch \(0\): (\S+)", m.text)
+        if m.type == "error" and not (url and url[1] in aborted):
+            errors.append(f"{name} console: {m.text}")
+
+    def on_failed(r) -> None:
+        if "ERR_ABORTED" in (r.failure or ""):
+            aborted.add(r.url)
+        else:
+            errors.append(f"{name} requestfailed: {r.url} {r.failure}")
+
+    page.on("console", on_console)
     page.on("pageerror", lambda e: errors.append(f"{name} pageerror: {e}"))
-    # 地図の移動で取り消されたタイルなどの ERR_ABORTED は失敗ではない
-    page.on(
-        "requestfailed",
-        lambda r: "ERR_ABORTED" not in (r.failure or "")
-        and errors.append(f"{name} requestfailed: {r.url} {r.failure}"),
-    )
+    page.on("requestfailed", on_failed)
 
 
 def with_exif(jpeg: bytes, order: str, gps=None, date=None) -> bytes:
@@ -107,6 +121,13 @@ field_error = """(sel) => {
     return { open: Boolean(input.closest('details')?.open), error: input.nextElementSibling?.matches('.field-error')
              ? input.nextElementSibling.textContent : null, message: m.hidden ? '' : m.textContent };
 }"""
+
+
+def at(page) -> str:
+    """決まった位置（「緯度, 経度」。無ければ空）。画面に出ている文と、送る値がそろっていることも見る。"""
+    text = page.inner_text("#point")
+    sent = page.evaluate("point ? `${point.lat}, ${point.lon}` : ''")
+    return sent if text == (sent or "位置はまだ決めていません") else f"食い違い：{text} / {sent}"
 
 
 def near(got, lat: float, lon: float) -> bool:
@@ -209,12 +230,121 @@ with sync_playwright() as p:
     page.screenshot(path=str(SHOTS / "admin-english.png"), full_page=True)
     page.wait_for_timeout(2500)
     page.locator("#pick-map canvas").click(position={"x": 420, "y": 140})
-    check(page.input_value("input[name=coords]") != "", "地図をクリックすると位置が入る")
-    page.fill("input[name=coords]", "35.0116, 135.7681")
-    page.locator("input[name=coords]").dispatch_event("change")
-    check(page.input_value("input[name=coords]") == "35.0116, 135.7681", "貼った「緯度, 経度」が入る")
-    page.fill("input[name=coords]", "")
-    page.locator("input[name=coords]").dispatch_event("change")
+    check(at(page) != "", "地図をクリックすると位置が入る")
+    page.fill("input[name=find]", "35.0116, 135.7681")
+    page.locator("input[name=find]").dispatch_event("change")
+    check(at(page) == "35.0116, 135.7681", "貼った「緯度, 経度」が入る")
+    page.click("#clear-point")
+    check(at(page) == "" and page.is_hidden("#clear-point"), "「位置を消す」で位置が外れる")
+
+    # 場所を名前で探す。検索サービスの答えは差し替える（本物には聞かない）
+    asked: list[str] = []
+    asked_at: list[float] = []
+    held = []  # 答えを止めている問い合わせ
+    kiyomizu = {"lat": "34.994303", "lon": "135.7844389", "name": "清水寺", "display_name": "清水寺, 東山区, 日本",
+                "address": {"suburb": "東山区", "city": "京都市", "province": "京都府", "country": "日本"}}
+    miyama = {"lat": "33.1510535", "lon": "130.5254128", "name": "清水寺", "display_name": "清水寺, みやま市, 日本",
+              "address": {"city": "みやま市", "province": "福岡県", "country": "日本"}}
+    tower = {"lat": "34.9875", "lon": "135.7593", "name": "京都タワー", "display_name": "京都タワー, 日本", "address": {}}
+    suthep = {"properties": {"name": "พระธาตุดอยสุเทพ", "city": "สุเทพ"}, "geometry": {"coordinates": [98.92159, 18.80496]}}
+
+    def nominatim(route):
+        q = parse_qs(urlsplit(route.request.url).query)
+        box = [float(n) for n in q["viewbox"][0].split(",")] if "viewbox" in q else None
+        wide = box and box[2] - box[0] >= 0.39 and box[1] - box[3] >= 0.39  # 拡大しきっていても約 40km 四方
+        asked.append("N:" + q["q"][0] + ("+範囲" if wide else "+狭い範囲" if box else ""))
+        asked_at.append(time.monotonic())
+        if q["q"][0] == "遅い所":
+            held.append(route)
+            return
+        if q["q"][0] == "止まった所":  # 送らずに失敗させる
+            route.abort("aborted")
+            return
+        route.fulfill(json={"清水寺": [kiyomizu, miyama], "京都タワー": [tower], }.get(q["q"][0], []),
+                      headers={"access-control-allow-origin": "*"})
+
+    def photon(route):
+        q = parse_qs(urlsplit(route.request.url).query)["q"][0]
+        asked.append("P:" + q)
+        if q == "どちらも止まった所":
+            route.abort("aborted")
+            return
+        route.fulfill(json={"features": [suthep] if q in ("Wat Doi Suthep", "止まった所") else []},
+                      headers={"access-control-allow-origin": "*"})
+
+    ctx.route("https://nominatim.openstreetmap.org/**", nominatim)
+    ctx.route("https://photon.komoot.io/**", photon)
+    found = page.locator("#found-list button")
+    state = page.locator("#find-state")
+
+    def search(q: str, until: str) -> None:
+        page.fill("input[name=find]", q)
+        page.press("input[name=find]", "Enter")
+        page.wait_for_function("(t) => document.querySelector('#find-state').textContent.includes(t)", arg=until)
+
+    place = page.input_value("input[name=place]")
+    page.evaluate("map.jumpTo({ center: [120, 25], zoom: 1.5 })")
+    page.fill("input[name=find]", "清水寺")
+    page.locator("input[name=find]").dispatch_event("keydown", {"key": "Enter", "isComposing": True})
+    page.wait_for_timeout(300)
+    check(asked == [], "打っただけ、変換を確定しただけでは探さない")
+    search("清水寺", "2 件見つかりました")
+    check(found.all_inner_texts()[0].split() == ["清水寺", "東山区,", "京都市,", "京都府,", "日本"] and asked == ["N:清水寺"]
+          and page.is_visible("#found a[href*='openstreetmap.org/copyright']") and page.is_hidden("#message"),
+          "名前で探すと、候補と出典が出る（世界全体を見ているときは範囲を付けない。フォームは送らない）")
+    page.screenshot(path=str(SHOTS / "admin-find.png"), full_page=True)
+    found.first.click()
+    check(at(page) == "34.994303, 135.784439" and page.is_hidden("#found")
+          and page.input_value("input[name=place]") == place, "候補を選ぶと位置が入り、手で入れた場所の名前は変えない")
+    page.fill("input[name=place]", "")
+    page.evaluate("map.jumpTo({ center: [120, 25], zoom: 1.5 })")
+    search("清水寺", "2 件見つかりました")
+    found.nth(1).click()
+    check(asked == ["N:清水寺"] and at(page) == "33.151054, 130.525413"
+          and page.input_value("input[name=place]") == "清水寺",
+          "同じ検索は聞き直さない。場所の名前が空なら候補の名前を入れる")
+    page.evaluate("map.jumpTo({ center: [135.76, 35], zoom: 15 })")
+    page.fill("input[name=find]", "京都タワー")
+    page.click("#find-go")
+    page.wait_for_function("document.querySelector('#find-state').textContent.includes('今の地図の周りを優先')")
+    found.first.click()
+    check(asked[-1] == "N:京都タワー+範囲" and page.input_value("input[name=place]") == "京都タワー",
+          "拡大していれば見えている範囲を優先する。前の候補の名前のままなら入れ替える")
+    search("Wat Doi Suthep", "1 件見つかりました")
+    check(asked[-2:] == ["N:Wat Doi Suthep+範囲", "P:Wat Doi Suthep"], "Nominatim で見つからなければ Photon に聞く")
+    search("どこにも無い所", "見つかりません")
+    check(page.is_hidden("#found"), "どちらにも無ければ、そう出る")
+    search("止まった所", "1 件見つかりました")
+    check(asked[-1] == "P:止まった所", "Nominatim につながらなければ Photon に聞く")
+    search("止まった所", "1 件見つかりました")
+    check(sum(a.startswith("N:止まった所") for a in asked) == 2,
+          "Nominatim につながらなかったときの答えは使い回さず、次は聞き直す")
+    search("どちらも止まった所", "検索できませんでした")
+    page.fill("input[name=find]", "遅い所")
+    for _ in range(5):  # 続けて押しても、待ちは積み上がらない
+        page.press("input[name=find]", "Enter")
+    for _ in range(30):
+        if held:
+            break
+        page.wait_for_timeout(100)
+    check(len(held) == 1, "続けて押しても、送る検索は 1 つで、すぐ送る")
+    search("35.0116, 135.7681", "")
+    try:
+        held[0].fulfill(json=[tower], headers={"access-control-allow-origin": "*"})
+    except PlaywrightError:
+        pass  # 取り消した問い合わせには答えられないことがある
+    page.wait_for_timeout(500)
+    gaps = [b - a for a, b in zip(asked_at, asked_at[1:])]
+    check(min(gaps) >= 0.95, f"Nominatim には 1 秒以上あけて聞く（いちばん短くて {min(gaps):.2f} 秒）")
+    check(at(page) == "35.0116, 135.7681" and page.is_hidden("#found") and state.inner_text() == "",
+          "探している間に「緯度, 経度」を入れると、前の検索の答えは捨てる")
+    page.fill("input[name=find]", "135.7681, 35.0116")
+    page.press("input[name=find]", "Enter")
+    check("「緯度, 経度」の順" in page.inner_text(".field-error") and at(page) == "35.0116, 135.7681",
+          "範囲の外の「緯度, 経度」は、欄の下に誤りを出し、位置を変えない")
+    page.fill("input[name=find]", "")
+    page.fill("input[name=place]", place)
+    page.click("#clear-point")
 
     south_west = read_exif(page, gps_le)
     check(near(south_west["gps"], -33.8568, -151.2153) and south_west["date"] is None,
@@ -233,7 +363,7 @@ with sync_playwright() as p:
     page.set_input_files("input[name=photos]", str(gps_jpg))
     page.wait_for_selector("#previews img")
     check(page.inner_text("#audio-name") == "ZOOM0042.WAV", "選んだ音声のファイル名が、選ぶ欄に出る")
-    check(page.input_value("input[name=coords]") == f"{LAT}, {LON}", "位置が空なら写真の位置が入る")
+    check(at(page) == f"{LAT}, {LON}", "位置が空なら写真の位置が入る")
     check(page.is_visible("#photo-pos"), "「写真の位置」のボタンが出る")
     page.screenshot(path=str(SHOTS / "admin-form.png"), full_page=True)
     page.get_by_role("button", name="アップロード").click()
@@ -278,7 +408,8 @@ with sync_playwright() as p:
     check(page.evaluate("""() => { const r = document.querySelector('#submit').getBoundingClientRect();
                                    return scrollY === 0 && r.top >= 0 && r.bottom <= innerHeight; }"""),
           "長い編集の画面でも、上を見ているときから「情報を保存」が画面の下に見えている")
-    check(page.input_value("input[name=coords]") == f"{LAT}, {LON}", "編集のときに位置が戻る")
+    check(at(page) == f"{LAT}, {LON}", "編集のときに位置が戻る")
+    check(page.is_hidden("#clear-point"), "保存した位置は消せないので、編集では「位置を消す」を出さない")
     check(page.evaluate("tags") == ["dawn", "鳥", "タイ"] and page.locator("#tag-box .tag-chip").count() == 3,
           "編集のときにタグが札で戻る（入れかけだったタグも付いている）")
     check(main.locator(".on").inner_text() == "生きもの"
@@ -792,7 +923,7 @@ with sync_playwright() as p:
     page.set_input_files("input[name=photos]", str(dated_jpg))
     page.wait_for_selector("#previews img")
     check(page.input_value("input[name=recorded_on]") == "2026-11-20", "写真の撮った日が録音日に入る")
-    check(page.input_value("input[name=coords]") == f"{KLAT}, {KLON}", "写真だけでも写真の位置が入る")
+    check(at(page) == f"{KLAT}, {KLON}", "写真だけでも写真の位置が入る")
     page.get_by_role("button", name="アップロード").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('登録しました（音声待ち）')",
                            timeout=60000)
@@ -833,7 +964,7 @@ with sync_playwright() as p:
     check(page.input_value("input[name=recorded_on]") == "2026-12-03", "X6 のファイル名（YYMMDD_）の日付が録音日に入る")
     page.set_input_files("input[name=photos]", str(date_only))
     page.wait_for_selector("#previews img")
-    check(page.input_value("input[name=recorded_on]") == "2026-12-03" and page.input_value("input[name=coords]") == "",
+    check(page.input_value("input[name=recorded_on]") == "2026-12-03" and at(page) == "",
           "音声のファイル名の日付は、写真の撮った日より先に使う")
     page.click("#previews figure button")
     page.get_by_role("button", name="アップロード").click()
@@ -851,7 +982,7 @@ with sync_playwright() as p:
     page.click("#tab-info-button")
     page.set_input_files("input[name=photos]", str(gps_jpg))
     page.wait_for_selector("#previews img")
-    check(page.input_value("input[name=coords]") == f"{LAT}, {LON}", "編集で足した写真の位置が入る")
+    check(at(page) == f"{LAT}, {LON}", "編集で足した写真の位置が入る")
     page.get_by_role("button", name="情報を保存").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('そろったので')", timeout=60000)
     item_b = published.locator(".item", has_text="音声が先")
@@ -860,6 +991,46 @@ with sync_playwright() as p:
     check(item_b.locator("img").count() == 1 and item_b.locator(".noimg").count() == 0,
           "写真を足して位置がそろうと公開し、一覧に写真が出る")
     page.screenshot(path=str(SHOTS / "admin-either.png"), full_page=True)
+
+    # ---- 管理画面：登録した写真を 1 枚ずつ消す ----
+    photos_of = ("(t) => fetch('api/recordings').then((r) => r.json())"
+                 ".then((l) => l.find((r) => r.title === t).photos.map((p) => p.position))")
+    item_b.locator(".item-link").click()
+    page.set_input_files("input[name=photos]", str(dated_jpg))
+    page.wait_for_selector("#previews figure.new")
+    page.fill("input[name=place]", "入れかけの場所")
+    asked = []
+    page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+    page.click("#previews figure.saved button")
+    check("原本はサーバーに残ります" in "".join(asked) and page.locator("#previews figure.saved").count() == 1
+          and page.evaluate(photos_of, "音声が先") == [0], "登録した写真の「×」は確かめ、やめれば消さない")
+    page.screenshot(path=str(SHOTS / "admin-photo-delete.png"), full_page=True)
+    page.once("dialog", lambda d: d.accept())
+    page.click("#previews figure.saved button")
+    page.wait_for_function("document.querySelector('#message').textContent.includes('写真を消しました')")
+    page.wait_for_function("!busy")
+    check(page.locator("#previews figure.saved").count() == 0 and page.evaluate(photos_of, "音声が先") == []
+          and page.inner_text("#head-photo") == "写真なし", "確かめると、保存を待たずに消え、見出しも「写真なし」になる")
+    check(page.input_value("input[name=place]") == "入れかけの場所" and page.locator("#previews figure.new").count() == 1
+          and page.is_enabled("#previews figure.new button"), "写真を消しても、入れかけの値とまだ送っていない写真は残る")
+    page.get_by_role("button", name="情報を保存").click()
+    page.wait_for_function("document.querySelector('#message').textContent.includes('保存しました')", timeout=60000)
+    check(page.evaluate(photos_of, "音声が先") == [1], "消した後に足した写真は、消した番号を使い回さない")
+    item_b.locator(".item-link").click()
+    page.set_input_files("input[name=photos]", str(dated_jpg))
+    page.wait_for_selector("#previews figure.new")
+    page.get_by_role("button", name="情報を保存").click()
+    page.wait_for_function("!busy && !editing", timeout=60000)
+    item_b.locator(".item-link").click()
+    # ほかの画面で 1 枚目を先に消していた：「×」は 404 になるが、読み直して残りの写真だけにする
+    page.evaluate("fetch(`api/recordings/${editing}/photos/1`, { method: 'DELETE' }).then((r) => r.status)")
+    seen = len(errors)
+    page.once("dialog", lambda d: d.accept())
+    page.locator("#previews figure.saved button").first.click()
+    page.wait_for_function("!busy && document.querySelectorAll('#previews figure.saved').length === 1")
+    check("-2-s.jpg" in page.get_attribute("#head-photo img", "src"),
+          "ほかの画面で消していた写真も欄から外れ、1 枚目が消えると次の写真が見出しになる")
+    errors[seen:] = [e for e in errors[seen:] if "404" not in e]  # 上の 404 は狙ったもの
 
     # ---- 管理画面：写真の枠（続けて選んでも、合わせて 10 枚まで） ----
     page.click(".tabs a[data-view=new]")
@@ -877,8 +1048,8 @@ with sync_playwright() as p:
     # ---- 管理画面：写真の無い録音・切る候補・一覧の検索と絞り込み ----
     main.get_by_role("button", name="自然現象").click()
     page.fill("input[name=title]", "風の端")
-    page.fill("input[name=coords]", "35.0116, 135.7681")
-    page.locator("input[name=coords]").dispatch_event("change")
+    page.fill("input[name=find]", "35.0116, 135.7681")
+    page.locator("input[name=find]").dispatch_event("change")
     page.set_input_files("input[name=audio]", str(WORK / "in/RUMBLE.WAV"))
     page.get_by_role("button", name="アップロード").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('アップロードしました')", timeout=60000)

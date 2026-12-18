@@ -195,6 +195,20 @@ pub fn remove_public_files(settings: &Settings, id: &str, positions: &[i64]) {
     }
 }
 
+/// 写真 1 枚の公開のファイル（大・小）を消す（公開ディレクトリと unlisted_dir の両方から）。
+/// 公開したくない写真が残ったままにならないよう、消せなければ失敗を返す（もう無いものは飛ばす）
+pub fn remove_public_photo(settings: &Settings, id: &str, position: i64) -> std::io::Result<()> {
+    for rel in [photo_rel(id, position, false), photo_rel(id, position, true)] {
+        for dir in [files_dir(settings, false), files_dir(settings, true)] {
+            match std::fs::remove_file(dir.join(&rel)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 公開ディレクトリを作り直し、設定があれば外へ同期する。同時には 1 つだけ動かす。
 pub struct Publisher {
     settings: Arc<Settings>,
@@ -313,7 +327,8 @@ mod tests {
     fn external_files_are_pinned_by_integrity() {
         fn tags(html: &str) -> Vec<&str> {
             html.split('<')
-                .filter(|t| t.contains("https://"))
+                // 押して開くだけのリンク（a）は読み込まないので数えない
+                .filter(|t| t.contains("https://") && !t.starts_with("a "))
                 .map(|t| t.split('>').next().unwrap_or(t))
                 .collect()
         }

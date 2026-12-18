@@ -425,6 +425,13 @@ pub fn set_hidden(conn: &Connection, id: &str, hidden: bool) -> Result<bool> {
     Ok(n == 1)
 }
 
+/// 写真を 1 枚、登録から外す。その番号の写真が無ければ false
+pub fn delete_photo(conn: &Connection, id: &str, position: i64) -> Result<bool> {
+    let n =
+        conn.execute("DELETE FROM photos WHERE recording_id = ?1 AND position = ?2", params![id, position])?;
+    Ok(n == 1)
+}
+
 pub fn delete(conn: &Connection, id: &str) -> Result<()> {
     conn.execute("DELETE FROM recordings WHERE id = ?1", [id])?;
     Ok(())

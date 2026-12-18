@@ -27,7 +27,8 @@ use crate::mastering;
 use crate::plan::{self, Overrides};
 use crate::profiles;
 use crate::publish::{
-    Publisher, audio_rel, files_dir, move_files, photo_rel, remove_public_files, unlisted_dir,
+    Publisher, audio_rel, files_dir, move_files, photo_rel, remove_public_files, remove_public_photo,
+    unlisted_dir,
 };
 use crate::records::{self, MetaInput};
 use crate::sources;
@@ -736,6 +737,17 @@ async fn add_audio(
     Ok(Json(out))
 }
 
+/// 足す写真の番号。DB の写真と、フォルダにある原本 photo-<n> の次から（拡張子は問わない）。
+/// 消した写真の番号を使い回すと公開のアドレスが同じになり、キャッシュに残った前の写真が出るので、
+/// 残してある原本の番号も避ける。
+fn next_photo_position(folder: &Path, existing: &[Photo]) -> std::io::Result<i64> {
+    let files = std::fs::read_dir(folder)?.flatten().filter_map(|e| {
+        let name = e.file_name().into_string().ok()?;
+        name.strip_prefix("photo-")?.split('.').next()?.parse::<u32>().ok().map(i64::from)
+    });
+    Ok(files.chain(existing.iter().map(|p| p.position)).max().map_or(0, |m| m + 1))
+}
+
 /// 写真を足す（音声から先に登録した録音や、公開中の録音にも）。並びは今ある写真の後ろ。
 /// 同じ録音に同時に足しても並びがぶつからないよう、DB の書き込みロックを取ってから番号を決める。
 async fn add_photos(
@@ -765,7 +777,7 @@ async fn add_photos(
             return Err(too_many_photos());
         }
         let parts = check_photos(&st, &input.photos)?;
-        let mut position = existing.iter().map(|p| p.position).max().map_or(0, |m| m + 1);
+        let mut position = next_photo_position(&folder, &existing).map_err(internal)?;
         for part in &parts {
             let p = part.input;
             let ext = records::safe_ext(&p.original.name);
@@ -796,6 +808,38 @@ async fn add_photos(
         if rec.published_rev.is_some() && !rec.hidden {
             st.publisher.rebuild();
         }
+        Ok(admin_view(&rec, &pics))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
+/// 写真を 1 枚消す。公開のファイル（大・小）を消し、登録から外す。原本は録音のフォルダに残す。
+/// 公開をやめる・戻すとぶつからないよう、書き込みロックの中で消す。ファイルを先に消すので、
+/// 途中で失敗しても登録が残り、もう一度消せる。
+async fn delete_photo(
+    State(st): State<AppState>,
+    UrlPath((id, position)): UrlPath<(String, i64)>,
+) -> ApiResult<Json<Value>> {
+    if !records::is_id(&id) {
+        return Err(not_found());
+    }
+    let out = blocking(move || {
+        let mut conn = db::open(&st.settings.db_path()).map_err(internal)?;
+        let tx =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        if !db::delete_photo(&tx, &id, position).map_err(internal)? {
+            return Err(not_found());
+        }
+        remove_public_photo(&st.settings, &id, position).map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        let rec = db::get(&conn, &id).map_err(internal)?.ok_or_else(not_found)?;
+        let pics = db::photos(&conn, &id).map_err(internal)?;
+        drop(conn);
+        // 公開の一覧を先に直す（meta.json が書けなくても、消した写真を一覧に残さない）。まだ公開していない
+        // 録音の写真も公開ディレクトリにあるので、外へ同期した分が残らないよう、いつも書き直す
+        st.publisher.rebuild();
+        records::write_meta_json(&st.settings.originals_dir.join(&id), &rec, &pics).map_err(internal)?;
         Ok(admin_view(&rec, &pics))
     })
     .await?;
@@ -913,6 +957,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/recordings/{id}/masters", axum::routing::post(upload_master))
         .route("/admin/api/recordings/{id}/audio", axum::routing::post(add_audio))
         .route("/admin/api/recordings/{id}/photos", axum::routing::post(add_photos))
+        .route("/admin/api/recordings/{id}/photos/{position}", axum::routing::delete(delete_photo))
         .nest_service("/admin/preview", preview)
         .nest_service("/admin/originals", originals)
         .route_layer(middleware::map_response(no_store))
@@ -959,6 +1004,21 @@ mod tests {
         assert_eq!(claim_audio(folder, ".wav").unwrap().0, "audio-1.wav");
         assert_eq!(claim_audio(folder, ".flac").unwrap().0, "audio.flac");
         assert_eq!(std::fs::read(folder.join("audio.wav")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_photo_number_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        assert_eq!(next_photo_position(folder, &[]).unwrap(), 0);
+        // 消した写真の原本（DB には無い）の番号も避ける。拡張子は問わない。写真でない名前は数えない
+        for name in ["photo-0.jpg", "photo-3.heic", "photo-2", "photo-x.jpg", "audio-9.wav"] {
+            std::fs::write(folder.join(name), b"original").unwrap();
+        }
+        assert_eq!(next_photo_position(folder, &[]).unwrap(), 4);
+        // 原本のファイルが無くても、DB にある番号は避ける
+        let pic = Photo { position: 6, file: "photo-6.jpg".into(), name: String::new(), width: 1, height: 1 };
+        assert_eq!(next_photo_position(folder, &[pic]).unwrap(), 7);
     }
 
     #[test]

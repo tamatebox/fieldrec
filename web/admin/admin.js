@@ -562,10 +562,16 @@ $('#tag-box').addEventListener('click', (e) => { if (e.target === e.currentTarge
 const validPoint = (lat, lon) => Number.isFinite(lat) && Number.isFinite(lon)
   && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
 
-function setPoint(lat, lon, { fly = false } = {}) {
+// 保存した位置は直せるが消せない（records::apply_patch）ので、位置のある録音では「位置を消す」を出さない
+function showPoint() {
+  $('#point').textContent = point ? `${point.lat}, ${point.lon}` : '位置はまだ決めていません';
+  $('#clear-point').hidden = !point || (editing && editingRec?.lat != null);
+}
+
+function setPoint(lat, lon, { fly = false, zoom = 11 } = {}) {
   if (!validPoint(lat, lon)) return;
   point = { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 };
-  inputs.coords.value = `${point.lat}, ${point.lon}`;
+  showPoint();
   if (!map) return;
   if (!marker) {
     marker = new maplibregl.Marker({ draggable: true }).setLngLat([point.lon, point.lat]).addTo(map);
@@ -573,12 +579,12 @@ function setPoint(lat, lon, { fly = false } = {}) {
   } else {
     marker.setLngLat([point.lon, point.lat]);
   }
-  if (fly) map.flyTo({ center: [point.lon, point.lat], zoom: Math.max(map.getZoom(), 11) });
+  if (fly) map.flyTo({ center: [point.lon, point.lat], zoom: Math.max(map.getZoom(), zoom) });
 }
 
 function clearPoint() {
   point = null;
-  inputs.coords.value = '';
+  showPoint();
   marker?.remove();
   marker = null;
 }
@@ -603,18 +609,161 @@ function initMap() {
   map.on('click', (e) => setPoint(e.lngLat.lat, e.lngLat.lng));
 }
 
-// 「35.0116, 135.7681」の形（Google マップでコピーできる形）を読む
-inputs.coords.addEventListener('change', () => {
-  const text = inputs.coords.value.trim();
-  if (!text) { clearPoint(); return; }
-  const m = text.match(/(-?\d+(?:\.\d+)?)\s*[,，\s]\s*(-?\d+(?:\.\d+)?)/);
-  const [lat, lon] = m ? [parseFloat(m[1]), parseFloat(m[2])] : [NaN, NaN];
-  if (!validPoint(lat, lon)) {
-    showFieldError(inputs.coords, '位置は「緯度, 経度」の形で入れてください（例：35.0116, 135.7681）', { scroll: false });
-    return;
+// ---- 場所を名前で探す ----
+// ブラウザから直接 Nominatim（OpenStreetMap）に聞き、見つからないかつながらなければ Photon に聞く。
+// Nominatim の規約：1 秒に 1 回まで、打つそばからの検索は禁止、出典を出す
+// https://operations.osmfoundation.org/policies/nominatim/
+
+const FIND_MAX = 5;
+const FIND_GAP = 1100; // Nominatim に続けて聞くときにあける時間（ms）
+const FIND_TIMEOUT = 10000;
+const NEAR_ZOOM = 5; // 地図をこれ以上に拡大していれば、見えている範囲を優先する
+const NEAR_MIN = 0.2; // その範囲は、中心から上下左右に少なくともこの度数（約 20km）。候補を選んだ直後の拡大した地図では狭すぎる
+const foundCache = new Map(); // 言葉と範囲 → 候補 [{ name, detail, lat, lon }]
+let finding = null; // 今の検索の AbortController
+let nextAsk = 0; // 次に Nominatim に聞いてよい時刻
+let foundName = null; // 選んだ候補から「場所の名前」に入れた名前
+
+const distinct = (name, parts) => [...new Set(parts.filter((p) => p && p !== name))].join(', ');
+
+async function getJson(url, signal) {
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function askNominatim(q, near, signal) {
+  await new Promise((done) => { setTimeout(done, Math.max(0, nextAsk - Date.now())); });
+  signal.throwIfAborted(); // 待つ間に捨てた検索は送らない（送る検索はいつも 1 つなので、間隔は送る直前に数える）
+  nextAsk = Date.now() + FIND_GAP;
+  const params = new URLSearchParams({
+    q, format: 'jsonv2', addressdetails: 1, limit: FIND_MAX, 'accept-language': 'ja,en',
+  });
+  if (near) params.set('viewbox', near.box.join());
+  const list = await getJson(`https://nominatim.openstreetmap.org/search?${params}`, signal);
+  return list.map((r) => {
+    const a = r.address || {};
+    const name = r.name || r.display_name.split(',')[0];
+    return {
+      name, lat: Number(r.lat), lon: Number(r.lon),
+      detail: distinct(name, [a.suburb, a.city || a.town || a.village || a.municipality || a.county,
+        a.province || a.state, a.country]),
+    };
+  });
+}
+
+async function askPhoton(q, near, signal) {
+  const params = new URLSearchParams({ q, limit: FIND_MAX });
+  if (near) { params.set('lat', near.lat); params.set('lon', near.lon); }
+  const { features } = await getJson(`https://photon.komoot.io/api/?${params}`, signal);
+  return features.map(({ properties: p, geometry }) => {
+    const name = p.name || [p.street, p.housenumber].filter(Boolean).join(' ') || p.city || q;
+    const [lon, lat] = geometry.coordinates;
+    return { name, lat, lon, detail: distinct(name, [p.district, p.city || p.county, p.state, p.country]) };
+  });
+}
+
+// 地図を拡大していれば、見えている範囲（狭ければ NEAR_MIN まで広げる。小数 2 桁）。世界全体を見ているときは null
+function nearMap() {
+  if (!map || map.getZoom() < NEAR_ZOOM) return null;
+  const b = map.getBounds();
+  const c = map.getCenter().wrap();
+  const r = (n) => Math.round(n * 100) / 100;
+  const x = Math.max((b.getEast() - b.getWest()) / 2, NEAR_MIN);
+  const y = Math.max((b.getNorth() - b.getSouth()) / 2, NEAR_MIN);
+  return { box: [c.lng - x, c.lat + y, c.lng + x, c.lat - y].map(r), lat: r(c.lat), lon: r(c.lng) };
+}
+
+async function findPlaces(q, near, signal) {
+  const key = JSON.stringify([q, near?.box]);
+  if (foundCache.has(key)) return foundCache.get(key);
+  let list = [];
+  let failed = null;
+  for (const ask of [askNominatim, askPhoton]) {
+    try {
+      const limit = AbortSignal.any([signal, AbortSignal.timeout(FIND_TIMEOUT)]);
+      list = (await ask(q, near, limit)).filter((r) => validPoint(r.lat, r.lon));
+    } catch (e) {
+      if (signal.aborted) throw e;
+      failed = e;
+    }
+    if (list.length) break;
   }
-  setPoint(lat, lon, { fly: true });
+  if (!list.length && failed) throw failed; // 片方でも聞けなかったら「無い」とは言わない
+  if (!failed) foundCache.set(key, list); // 一時的につながらなかったときの答えは使い回さない
+  return list;
+}
+
+function closeFound(text = '') {
+  finding?.abort();
+  finding = null;
+  $('#found').hidden = true;
+  $('#found-list').replaceChildren();
+  $('#find-state').textContent = text;
+}
+
+function pickFound(r) {
+  closeFound();
+  setPoint(r.lat, r.lon, { fly: true, zoom: 15 });
+  // 手で入れた名前は変えない（前に選んだ候補の名前のままなら入れ替える）
+  if (!inputs.place.value.trim() || inputs.place.value === foundName) {
+    foundName = r.name.slice(0, inputs.place.maxLength);
+    inputs.place.value = foundName;
+    showEnState();
+  }
+  $('#point').focus({ preventScroll: true }); // 押したボタンは消えるので、決まった位置へ移す
+}
+
+// 「35.0116, 135.7681」の形（Google マップでコピーできる形）なら位置に入れて true。範囲の外なら誤りを出す
+function takeCoords() {
+  const m = inputs.find.value.normalize('NFKC')
+    .match(/^\s*\(?\s*(-?\d+(?:\.\d+)?)\s*[,、\s]\s*(-?\d+(?:\.\d+)?)\s*\)?\s*$/);
+  if (!m) return false;
+  closeFound();
+  const [lat, lon] = [parseFloat(m[1]), parseFloat(m[2])];
+  if (validPoint(lat, lon)) {
+    inputs.find.value = ''; // 決まった位置は地図の下に出る
+    setPoint(lat, lon, { fly: true });
+  } else {
+    showFieldError(inputs.find, '位置は「緯度, 経度」の順で入れてください（例：35.0116, 135.7681）', { scroll: false });
+  }
+  return true;
+}
+
+async function find() {
+  if (takeCoords()) return;
+  const q = inputs.find.value.trim();
+  closeFound();
+  if (!q) return;
+  const mine = new AbortController();
+  finding = mine;
+  $('#find-state').textContent = '探しています…';
+  const near = nearMap();
+  try {
+    const list = await findPlaces(q, near, mine.signal);
+    if (finding !== mine) return; // 待つ間に、別の検索をしたか、別の録音に移った
+    const wider = near ? '今の地図の周りを優先しています。ほかの地域は、地図を縮小して探してください' : '';
+    if (!list.length) {
+      closeFound('見つかりません。別の書き方（正式な名前、現地の言葉、英語）で探すか、地図を押してください');
+      return;
+    }
+    $('#found-list').replaceChildren(...list.map((r) => el('li', {},
+      el('button', { type: 'button', onclick: () => pickFound(r) }, el('span', {}, r.name), el('small', {}, r.detail)))));
+    $('#found').hidden = false;
+    $('#find-state').textContent = `${list.length} 件見つかりました。${wider}`;
+  } catch {
+    if (finding === mine) closeFound('検索できませんでした。時間をおいて探し直すか、地図を押してください');
+  }
+}
+
+$('#find-go').addEventListener('click', find);
+inputs.find.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return; // 変換中の Enter は変換の確定
+  e.preventDefault(); // フォームを送らない
+  if (!e.repeat) find();
 });
+inputs.find.addEventListener('change', takeCoords); // 貼っただけで「探す」を押さなくても位置に入る
+$('#clear-point').addEventListener('click', () => { clearPoint(); $('#point').focus({ preventScroll: true }); });
 
 $('#photo-pos').addEventListener('click', () => {
   const gps = photos.find((p) => p.gps)?.gps;
@@ -825,11 +974,17 @@ async function preparePhoto(file) {
   }
 }
 
-// 「編集」のときに、もう登録してある写真（外せない）
+// 「編集」のときに、もう登録してある写真（「×」で、確かめてからすぐ消す）
 const savedPhotos = () => (editing && editingRec?.photos) || [];
 
 function renderPreviews() {
-  const saved = savedPhotos().map((p) => el('figure', { class: 'saved' }, el('img', { src: p.thumb, alt: '' })));
+  const saved = savedPhotos().map((p) => el('figure', { class: 'saved' },
+    el('img', { src: p.thumb, alt: '' }),
+    el('button', {
+      type: 'button', title: '消す', 'aria-label': '登録したこの写真を消す',
+      disabled: busy, onclick: () => deleteSavedPhoto(p),
+    }, '×'),
+  ));
   $('#previews').replaceChildren(...saved, ...photos.map((p, i) => el('figure', { class: 'new' },
     el('img', { src: p.url, alt: '' }),
     el('button', {
@@ -843,6 +998,31 @@ function renderPreviews() {
       },
     }, '×'),
   )));
+}
+
+// 登録した写真を 1 枚消す。「情報を保存」を待たずに消し、入れかけの値とまだ送っていない写真には触らない
+async function deleteSavedPhoto(p) {
+  const r = editingRec;
+  if (busy || !r) return;
+  if (!confirm('この写真を消しますか？\n公開から外れます。原本はサーバーに残ります。')) return;
+  try {
+    setBusy(true);
+    const view = await api(`recordings/${r.id}/photos/${p.position}`, { method: 'DELETE' });
+    // ほかで rev が変わっていたら、写真だけを替えて rev は古いまま残す（公開をやめるときと同じ）
+    if (editing === r.id) showEditState(view.rev === r.rev ? view : { ...r, photos: view.photos });
+    message('写真を消しました（Cloudflare のキャッシュに残った分は、しばらく見えることがあります）');
+    await refresh();
+  } catch (e) {
+    message(e.message, true);
+    // サーバーでは消えていることがある（応答が途中で切れた、ほかの画面で先に消した）ので、写真を読み直す
+    try {
+      await refresh();
+      const x = items.find((i) => i.id === r.id);
+      if (x && editing === r.id) showEditState(x.rev === r.rev ? x : { ...r, photos: x.photos });
+    } catch { /* 読み直せなければ、上の知らせだけを出す */ }
+  } finally {
+    setBusy(false);
+  }
 }
 
 inputs.photos.addEventListener('change', async () => {
@@ -1073,6 +1253,8 @@ function resetForm() {
   renderTags();
   clearPhotos();
   clearPoint();
+  closeFound();
+  foundName = null;
   $('#photo-pos').hidden = true;
   inputs.recorded_on.value = today();
   dateFrom = null;
@@ -1355,6 +1537,7 @@ const hasCut = (s) => Boolean(s && (s.trim_start != null || s.trim_end != null))
 // 記録と、記録で決まるもの（見出し、ボタン、試聴、失敗の知らせ、ダウンロード）だけを描く（入れかけの値には触らない）
 function renderRecord(r) {
   editingRec = r;
+  showPoint();
   renderListen(r);
   if (!r) return;
   renderHead(r);
@@ -1941,7 +2124,7 @@ function route() {
   try {
     initMap();
   } catch {
-    message('地図を読み込めません。位置を「緯度, 経度」の形で入れてください', true);
+    message('地図を読み込めません。位置は「場所を探す」で、名前か「緯度, 経度」で入れてください', true);
   }
   resetForm();
   // 公開ページの「編集」から来たとき（/admin/?edit=<ID>）は、その録音の編集を開く

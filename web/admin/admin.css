@@ -227,6 +227,19 @@ details.more[open] > summary::before { transform: rotate(90deg); }
 .picker { display: grid; gap: 8px; }
 .picker .label { margin: 0; }
 #pick-map { height: 260px; border-radius: 12px; border: 1px solid var(--line); background: var(--wash); }
+#find-state:empty { display: none; }
+#found-list { margin: 0 0 4px; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+#found-list li + li { border-top: 1px solid var(--line); }
+#found-list button {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; width: 100%; border: 0; border-radius: 0;
+  text-align: left; overflow-wrap: anywhere;
+}
+#found-list button:hover { background: var(--wash); }
+#found-list button:focus-visible { outline-offset: -2px; }
+#found-list small { color: var(--muted); font-size: 14px; font-weight: 400; }
+#found a { color: inherit; }
+.point-row { align-items: center; }
+#point { flex: 1 1 220px; font-size: 15px; }
 
 /* ---- タグ：1 つずつの札と、前に使ったタグの候補 ---- */
 

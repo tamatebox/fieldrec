@@ -79,11 +79,21 @@
         </div>
         <div class="picker">
           <span class="label">位置</span>
-          <div id="pick-map"></div>
-          <p class="hint">地図を押して印を置く（印は動かせる）。写真に位置情報があれば、そこを入れる。後から足してもよい</p>
           <div class="row">
-            <label class="grow">緯度, 経度 <input name="coords" inputmode="decimal" autocomplete="off"
-              placeholder="例：35.0116, 135.7681"></label>
+            <label class="grow">場所を探す <input name="find" autocomplete="off" enterkeyhint="search"
+              placeholder="例：清水寺、35.01, 135.77"></label>
+            <button type="button" id="find-go">探す</button>
+          </div>
+          <p id="find-state" class="hint" role="status"></p>
+          <div id="found" hidden>
+            <ul id="found-list" aria-label="見つかった場所"></ul>
+            <p class="hint"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a></p>
+          </div>
+          <div id="pick-map"></div>
+          <p class="hint">名前で探すか、「緯度, 経度」を貼るか、地図を押して印を置く（印は動かせる）。写真に位置情報があれば、そこを入れる。後から足してもよい</p>
+          <div class="row point-row">
+            <output id="point" tabindex="-1"></output>
+            <button type="button" id="clear-point" class="quiet" hidden>位置を消す</button>
             <button type="button" id="photo-pos" hidden>写真の位置</button>
             <button type="button" id="here">現在地</button>
           </div>
