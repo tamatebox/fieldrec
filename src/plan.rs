@@ -230,7 +230,7 @@ mod tests {
     fn defaults_come_from_the_profile_and_overrides_win() {
         let keep = profiles::get(KEEP).unwrap();
         let p = decide(keep, 120.0, &Overrides::default()).unwrap();
-        assert_eq!((p.trim_start, p.trim_end, p.target_lufs, p.max_limit_db), (0.0, 0.0, -20.0, None));
+        assert_eq!((p.trim_start, p.trim_end, p.target_lufs, p.max_limit_db), (0.0, 0.0, -23.0, None));
         assert_eq!((p.profile.key, p.highpass_hz), (KEEP, keep.preset.highpass_hz));
         let ov = Overrides {
             use_master: false,
@@ -244,10 +244,10 @@ mod tests {
         assert_eq!((p.trim_start, p.trim_end, p.target_lufs, p.max_limit_db), (1.3, 2.0, -24.0, Some(3.0)));
         // 型を選べば、おすすめの型ではなくそちらの既定。目標の上書きは型を変えても勝つ
         let p = decide(keep, 120.0, &Overrides { profile: Some(EVEN.into()), ..Default::default() }).unwrap();
-        assert_eq!((p.profile.key, p.target_lufs, p.comp.is_some()), (EVEN, -16.0, true));
-        let ov = Overrides { profile: Some(RECEIVED.into()), target_lufs: Some(-18.0), ..Default::default() };
+        assert_eq!((p.profile.key, p.target_lufs, p.comp.is_some()), (EVEN, -18.0, true));
+        let ov = Overrides { profile: Some(RECEIVED.into()), target_lufs: Some(-14.0), ..Default::default() };
         let p = decide(keep, 120.0, &ov).unwrap();
-        assert_eq!((p.profile.key, p.target_lufs, p.lowpass_hz), (RECEIVED, -18.0, 12000));
+        assert_eq!((p.profile.key, p.target_lufs, p.lowpass_hz), (RECEIVED, -14.0, 12000));
         assert_eq!(p.to_json()["profile"], RECEIVED);
     }
 
