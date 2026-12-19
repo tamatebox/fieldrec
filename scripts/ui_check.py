@@ -575,6 +575,12 @@ with sync_playwright() as p:
     dock_audio = "document.querySelector('#dock audio')"
     check(pub.is_visible("#dock") and pub.inner_text("#dock .dock-title") == "朝の森"
           and pub.evaluate(f"!{dock_audio}.paused"), "鳴らしたまま一覧へ戻ると、下のプレーヤーで鳴り続ける")
+    # ロック画面・通知（Media Session）に、鳴らしている録音のタイトルと 1 枚目の写真が出る
+    session = pub.evaluate("""() => { const m = navigator.mediaSession; return m && m.metadata
+        ? [m.metadata.title, m.metadata.artwork.map((w) => w.src), m.playbackState] : null; }""")
+    thumb = pub.evaluate("byId.get(playing.r.id).photos[0].thumb")
+    check(session is not None and session[0] == "朝の森" and session[1] == [thumb] and session[2] == "playing",
+          f"ロック画面に鳴らしている録音のタイトルと写真が出る（{session}）")
     pub.click("#list-close")
     pub.wait_for_timeout(500)
     check(pub.is_hidden("#panel") and pub.is_visible("#dock") and pub.evaluate(f"!{dock_audio}.paused"),
@@ -594,8 +600,64 @@ with sync_playwright() as p:
     pub.wait_for_function(f"{dock_audio}.paused && document.querySelector('#dock .dock-play').getAttribute('aria-label') === '再生'",
                           timeout=5000)
     check(pub.evaluate(f"{dock_audio}.paused"), "プレーヤーで一時停止できる")
+    check(pub.evaluate("navigator.mediaSession.playbackState") == "paused", "一時停止すると、ロック画面も一時停止になる")
+    # 15 秒の戻す・進める（0 で止まる）。末尾で止まるのは、鳴らし終えてプレーヤーが片付かないよう、関数だけで見る
+    def seek_to(t: float) -> float:
+        pub.evaluate(f"""() => new Promise((res) => {{ const a = {dock_audio};
+            a.addEventListener('seeked', () => res(), {{ once: true }}); a.currentTime = {t}; }})""")
+        return pub.evaluate(f"{dock_audio}.currentTime")
+
+    def click_and_seeked(sel: str) -> float:
+        pub.evaluate(f"""() => new Promise((res) => {{ const a = {dock_audio};
+            a.addEventListener('seeked', () => res(), {{ once: true }});
+            document.querySelector('{sel}').click(); }})""")
+        return pub.evaluate(f"{dock_audio}.currentTime")
+
+    seek_to(1)
+    fwd = click_and_seeked("#dock .dock-fwd")
+    back = click_and_seeked("#dock .dock-back")
+    back0 = click_and_seeked("#dock .dock-back")
+    check(abs(fwd - 16) < 0.3 and abs(back - 1) < 0.3 and back0 == 0,
+          f"プレーヤーで 15 秒進める・戻す、0 で止まる（1 → {fwd:.2f} → {back:.2f} → {back0:.2f}）")
+    ends = pub.evaluate("""() => { const a = { duration: 10, currentTime: 8 }; skip(a, 15);
+        const b = { duration: NaN, currentTime: 3 }; skip(b, 15); return [a.currentTime, b.currentTime]; }""")
+    check(ends == [10, 3], f"進めるは末尾で止まり、長さが分からないうちは動かない（{ends}）")
+    # シークバー：動かしている間は時刻だけ替わり（鳴っている位置に引き戻されない）、離した位置へ動く
+    pub.evaluate("""() => { const s = document.querySelector('#dock .dock-seek');
+        s.value = '12'; s.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('#dock audio').dispatchEvent(new Event('timeupdate')); }""")
+    held = pub.evaluate("[document.querySelector('#dock .dock-seek').value, "
+                        "document.querySelector('#dock .dock-time').textContent, "
+                        "document.querySelector('#dock .dock-seek').getAttribute('aria-valuetext')]")
+    check(held[0] == "12" and held[1].startswith("0:12 / ") and held[2].startswith("12秒 / ")
+          and held[2].endswith("秒"), f"シークバーを動かしている間は、その時刻を出し、読み上げは「秒」で言う（{held}）")
+    pub.evaluate(f"""() => new Promise((res) => {{ const a = {dock_audio};
+        a.addEventListener('seeked', () => res(), {{ once: true }});
+        document.querySelector('#dock .dock-seek').dispatchEvent(new Event('change', {{ bubbles: true }})); }})""")
+    moved = pub.evaluate(f"{dock_audio}.currentTime")
+    check(abs(moved - 12) < 0.3 and not pub.is_disabled("#dock .dock-seek"),
+          f"シークバーを離すと、その位置へ動く（{moved:.2f} 秒）")
+    pub.screenshot(path=str(SHOTS / "public-dock-seek.png"))
+    # 動かし始めた値に戻して離すと change が来ない。それでも動かしている途中のままにならず、
+    # 鳴っている位置に付いていく（つまみの真ん中から右へ動かして戻す）
+    knob = pub.evaluate("""() => { const s = document.querySelector('#dock .dock-seek'), r = s.getBoundingClientRect();
+        const f = Number(s.value) / Number(s.max); return [r.left + 14 + f * (r.width - 28), r.top + r.height / 2]; }""")
+    pub.mouse.move(knob[0], knob[1])
+    pub.mouse.down()
+    pub.mouse.move(knob[0] + 40, knob[1], steps=5)
+    pub.mouse.move(knob[0], knob[1], steps=5)
+    pub.mouse.up()
+    pub.wait_for_timeout(100)
+    seek_to(3)
+    pub.wait_for_timeout(100)
+    follow = pub.evaluate("[scrubbing, document.querySelector('#dock .dock-seek').value, "
+                          "document.querySelector('#dock .dock-time').textContent]")
+    check(follow[0] is False and follow[1] == "3" and follow[2].startswith("0:03 / "),
+          f"シークバーを動かし始めた値に戻して離しても、鳴っている位置に付いていく（{follow}）")
     pub.click("#dock .dock-stop")
     check(pub.is_hidden("#dock") and pub.locator("audio").count() == 0, "プレーヤーの × で止めて消える")
+    check(pub.evaluate("navigator.mediaSession.metadata === null && navigator.mediaSession.playbackState === 'none'"),
+          "× で止めると、ロック画面からも消える")
     # 鳴らしていない詳細を閉じても、プレーヤーは出ない
     pub.click("#list-toggle")
     pub.click(".card")
@@ -755,6 +817,8 @@ with sync_playwright() as p:
           and not mp.evaluate(overlap, "#list-toggle, .corner, .maplibregl-ctrl-attrib"),
           "スマホでも地図へ戻って鳴り続け、プレーヤーは「一覧」・右下のリンク・出典に重ならない")
     mp.screenshot(path=str(SHOTS / "mobile-dock.png"))
+    seek_h = mp.evaluate("document.querySelector('#dock .dock-seek').getBoundingClientRect().height")
+    check(seek_h >= 44, f"スマホでシークバーを押せる高さは 44px 以上（{seek_h}px）")
     # 出典を広げても（ⓘ を押す）、プレーヤーにかからない
     mp.click(".maplibregl-ctrl-attrib-button")
     mp.wait_for_selector(".maplibregl-compact-show")

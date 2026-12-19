@@ -10,6 +10,9 @@ const EN = document.documentElement.lang === 'en';
 // data・MP3・写真は、この JS の置き場所（公開ディレクトリの一番上）から読む。英語のページは 1 つ下にある
 const ROOT = new URL('.', document.currentScript.src);
 const at = (rel) => new URL(rel, ROOT).href;
+// 下のプレーヤーの「戻す」「進める」の秒数（広告を飛ばすわけではないので、左右同じ長さ）。
+// ロック画面の戻す・進めるは、OS が渡す秒数に従う
+const SKIP = 15;
 
 const T = EN ? {
   all: 'All', clearTag: 'Clear the tag filter', list: 'List', listN: (n) => `List (${n})`,
@@ -17,12 +20,14 @@ const T = EN ? {
   emptyHere: 'No recordings in this area', photo: 'Show this photo', toList: '← List', toMap: 'Back to the map',
   edit: 'Edit', failed: (m) => `Could not load (${m})`, sep: ', ', versions: 'Which sound to play',
   play: 'Play', pause: 'Pause', stop: 'Stop playing', openRec: 'Show the details', player: 'Now playing',
+  back: `Back ${SKIP} seconds`, fwd: `Forward ${SKIP} seconds`, seek: 'Position',
 } : {
   all: 'すべて', clearTag: 'タグの絞り込みを外す', list: '一覧', listN: (n) => `一覧（${n} 件）`,
   none: 'まだ録音がありません', count: (n) => `${n} 件の録音`,
   emptyHere: 'この範囲に録音はありません', photo: '写真を切り替える', toList: '← 一覧へ', toMap: '地図へ戻る',
   edit: '編集', failed: (m) => `読み込めませんでした（${m}）`, sep: '、', versions: 'どちらの音を聴くか',
   play: '再生', pause: '一時停止', stop: '再生をやめる', openRec: '詳細を開く', player: '再生中の録音',
+  back: `${SKIP}秒戻す`, fwd: `${SKIP}秒進める`, seek: '再生位置',
 };
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
   'October', 'November', 'December'];
@@ -100,6 +105,17 @@ function fmtDuration(sec) {
   const m = Math.floor((s % 3600) / 60);
   const ss = String(s % 60).padStart(2, '0');
   return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+
+// 読み上げ用の長さ（シークバーの aria-valuetext）。「1:23」ではなく「1分23秒」と読ませる
+function fmtSpoken(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  if (!EN) return (h ? `${h}時間` : '') + (h || m ? `${m}分` : '') + `${ss}秒`;
+  const unit = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  return [h ? unit(h, 'hour') : null, h || m ? unit(m, 'minute') : null, unit(ss, 'second')].filter(Boolean).join(' ');
 }
 
 function fmtDate(d) {
@@ -446,11 +462,21 @@ function newTrack(r) {
     // 別の録音を鳴らし始めたら、前に鳴らしていた録音（下のプレーヤーにある）は止めて外す
     if (playing && playing !== track) stopTrack(playing);
     playing = track;
+    sessionMeta(track);
     renderDock();
   });
-  audio.addEventListener('pause', renderDock);
+  // iOS は、鳴り始める前に登録したロック画面の操作を捨てることがあるので、鳴り始めるたびに登録し直す
+  audio.addEventListener('playing', () => { if (track === playing) sessionActions(); });
+  audio.addEventListener('pause', () => {
+    if (track === playing && MS) MS.playbackState = 'paused';
+    renderDock();
+  });
   audio.addEventListener('timeupdate', dockTime);
   audio.addEventListener('loadedmetadata', dockTime);
+  audio.addEventListener('durationchange', dockTime);
+  for (const ev of ['play', 'loadedmetadata', 'durationchange', 'seeked', 'pause', 'ratechange']) {
+    audio.addEventListener(ev, () => sessionPosition(track));
+  }
   // プレーヤーで鳴らしていた録音が終わったら、プレーヤーを片付ける（詳細にあるときは、そのまま残す）
   audio.addEventListener('ended', () => { if (track !== shown) stopTrack(track); });
   return track;
@@ -459,8 +485,17 @@ function newTrack(r) {
 function stopTrack(track) {
   track.audio.pause();
   track.audio.remove();
-  if (playing === track) playing = null;
+  if (playing === track) {
+    playing = null;
+    sessionClear();
+  }
   renderDock();
+}
+
+// 位置を sec 秒動かす（0 と末尾で止める）。長さが分かるまでは動かさない
+function skip(audio, sec) {
+  if (!Number.isFinite(audio.duration)) return;
+  audio.currentTime = Math.min(Math.max(audio.currentTime + sec, 0), audio.duration);
 }
 
 // 詳細から録音を外すとき（閉じる・別の録音を開く）。鳴っていれば止めずにプレーヤーへ移す。
@@ -480,23 +515,56 @@ function releaseShown() {
 }
 
 // 下の小さなプレーヤー。前の HTML がキャッシュに残っていても出せるよう、ここで作って body に足す。
-// <audio> はこの中に隠して置き、再生・一時停止とタイトル（押すと詳細を開く）と × だけを見せる
+// <audio> はこの中に隠して置く。上の段に戻す・再生／一時停止・進めると、タイトル（押すと詳細を開く）と ×、
+// 下の段にシークバーと経過時間を出す
+let scrubbing = false; // シークバーを動かしている途中（離すまで位置は入れず、時刻だけ替える）
+
+function endScrub() {
+  setTimeout(() => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    dockTime();
+  });
+}
+
 function dock() {
   let d = $('#dock');
   if (d) return d;
+  const skipButton = (cls, label, sec, text) => el('button', {
+    class: `dock-skip ${cls}`, type: 'button', 'aria-label': label, title: label,
+    onclick: () => { if (playing) skip(playing.audio, sec); },
+  }, text);
   d = el('div', { id: 'dock', class: 'dock', role: 'region', 'aria-label': T.player, hidden: true },
-    el('button', { class: 'dock-play', type: 'button', onclick: () => {
-      const a = playing?.audio;
-      if (!a) return;
-      if (a.paused) a.play().catch(() => {}); else a.pause();
-    } }),
-    el('button', { class: 'dock-title', type: 'button', title: T.openRec, onclick: () => {
-      if (playing) open(playing.r.id, { fly: true });
-    } }),
-    el('span', { class: 'dock-time' }),
-    el('button', { class: 'close dock-stop', type: 'button', 'aria-label': T.stop, title: T.stop, onclick: () => {
-      if (playing) stopTrack(playing);
-    } }, '×'));
+    el('div', { class: 'dock-row' },
+      skipButton('dock-back', T.back, -SKIP, `−${SKIP}`),
+      el('button', { class: 'dock-play', type: 'button', onclick: () => {
+        const a = playing?.audio;
+        if (!a) return;
+        if (a.paused) a.play().catch(() => {}); else a.pause();
+      } }),
+      skipButton('dock-fwd', T.fwd, SKIP, `+${SKIP}`),
+      el('button', { class: 'dock-title', type: 'button', title: T.openRec, onclick: () => {
+        if (playing) open(playing.r.id, { fly: true });
+      } }),
+      el('button', { class: 'close dock-stop', type: 'button', 'aria-label': T.stop, title: T.stop, onclick: () => {
+        if (playing) stopTrack(playing);
+      } }, '×')),
+    el('div', { class: 'dock-row' },
+      // 矢印キーでも動く（1 秒ずつ。input と change が続けて来る）。ドラッグは離したときに change が来る。
+      // 動かし始めた値に戻して離すと change が来ないので、離したとき・外れたときにも動かしている途中を下ろす
+      // （change が来るときは先に来て下ろしてあるので、何もしない）
+      el('input', {
+        class: 'dock-seek', type: 'range', min: '0', max: '0', step: '1', value: '0', 'aria-label': T.seek,
+        oninput: () => { scrubbing = true; dockTime(); },
+        onchange: (e) => {
+          scrubbing = false;
+          const a = playing?.audio;
+          if (a && Number.isFinite(a.duration)) a.currentTime = Math.min(Number(e.target.value), a.duration);
+          dockTime();
+        },
+        onpointerup: endScrub, onpointercancel: endScrub, onblur: endScrub,
+      }),
+      el('span', { class: 'dock-time' })));
   document.body.append(d);
   return d;
 }
@@ -507,7 +575,10 @@ function renderDock() {
   const on = Boolean(playing) && playing !== shown;
   d.hidden = !on;
   document.body.classList.toggle('dock-open', on);
-  if (!on) return;
+  if (!on) {
+    scrubbing = false;
+    return;
+  }
   const paused = playing.audio.paused;
   const b = $('.dock-play', d);
   b.textContent = paused ? '▶' : '❚❚';
@@ -516,12 +587,81 @@ function renderDock() {
   dockTime();
 }
 
+// 経過時間とシークバー。長さが分かるまで（読み込みの間）はシークバーを押せなくする
 function dockTime() {
   const d = $('#dock');
   if (!d || d.hidden || !playing) return;
   const a = playing.audio;
-  const total = Number.isFinite(a.duration) ? a.duration : playing.r.duration;
-  $('.dock-time', d).textContent = fmtDuration(a.currentTime) + (total ? ` / ${fmtDuration(total)}` : '');
+  const known = Number.isFinite(a.duration) && a.duration > 0;
+  const total = known ? a.duration : playing.r.duration;
+  const seek = $('.dock-seek', d);
+  seek.disabled = !known;
+  if (!known) scrubbing = false;
+  if (!scrubbing) {
+    seek.max = known ? String(a.duration) : '0';
+    seek.value = String(known ? a.currentTime : 0);
+  }
+  const t = scrubbing ? Number(seek.value) : a.currentTime;
+  $('.dock-time', d).textContent = fmtDuration(t) + (total ? ` / ${fmtDuration(total)}` : '');
+  seek.setAttribute('aria-valuetext', fmtSpoken(t) + (total ? ` / ${fmtSpoken(total)}` : ''));
+}
+
+// ---- ロック画面・通知（Media Session） ----
+// 鳴らしている録音（詳細の中でもプレーヤーでも）のタイトル・場所・1 枚目の写真を出し、
+// 再生・一時停止・戻す・進める・位置の移動を受ける。前後の曲は無い（1 つずつ聴く）
+const MS = 'mediaSession' in navigator ? navigator.mediaSession : null;
+
+function sessionMeta(track) {
+  if (!MS || typeof MediaMetadata === 'undefined') return;
+  const { r } = track;
+  try {
+    MS.metadata = new MediaMetadata({
+      title: (EN && r.en?.title) || r.title,
+      artist: (EN && r.en?.place) || r.place || '',
+      album: 'fieldrec',
+      artwork: r.photos.length ? [{ src: r.photos[0].thumb, type: 'image/webp' }] : [],
+    });
+  } catch { /* 出せなくても鳴らすのは続ける */ }
+  MS.playbackState = 'playing';
+}
+
+function sessionActions() {
+  if (!MS) return;
+  const set = (action, fn) => {
+    try { MS.setActionHandler(action, fn); } catch { /* このブラウザに無い操作 */ }
+  };
+  set('play', () => playing?.audio.play().catch(() => {}));
+  set('pause', () => playing?.audio.pause());
+  set('seekbackward', (e) => { if (playing) skip(playing.audio, -(e.seekOffset || SKIP)); });
+  set('seekforward', (e) => { if (playing) skip(playing.audio, e.seekOffset || SKIP); });
+  set('seekto', (e) => {
+    const a = playing?.audio;
+    if (!a || !Number.isFinite(a.duration)) return;
+    const t = Math.min(Math.max(e.seekTime, 0), a.duration);
+    if (e.fastSeek && 'fastSeek' in a) a.fastSeek(t); else a.currentTime = t;
+  });
+  set('previoustrack', null);
+  set('nexttrack', null);
+}
+
+// ロック画面のバーの長さと位置。位置が長さを越えると例外になるので詰める
+function sessionPosition(track) {
+  if (!MS?.setPositionState || track !== playing) return;
+  const a = track.audio;
+  if (!Number.isFinite(a.duration) || a.duration <= 0) return;
+  try {
+    MS.setPositionState({
+      duration: a.duration, playbackRate: a.playbackRate || 1,
+      position: Math.min(Math.max(a.currentTime, 0), a.duration),
+    });
+  } catch { /* 出せなくても鳴らすのは続ける */ }
+}
+
+function sessionClear() {
+  if (!MS) return;
+  MS.metadata = null;
+  MS.playbackState = 'none';
+  try { MS.setPositionState?.(); } catch { /* 消せなくても次に鳴らすときに上書きする */ }
 }
 
 // 言葉を替えるリンク（日本語 ⇄ English）。開いている録音を # で渡し、替えた先でも開く
