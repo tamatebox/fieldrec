@@ -210,16 +210,9 @@ fn upload_master_publish_edit_delete() {
     let jpg: PathBuf = src.join("p.jpg");
     ffmpeg(&["-f", "lavfi", "-i", "color=c=red:s=64x48", "-frames:v", "1", jpg.to_str().unwrap()]);
 
-    let ids = [
-        "0f8fad5b-d9cb-469f-a165-70867728950e",
-        "1f8fad5b-d9cb-469f-a165-70867728950e",
-        "2f8fad5b-d9cb-469f-a165-70867728950e",
-        "3f8fad5b-d9cb-469f-a165-70867728950e",
-    ];
+    let ids = ["0f8fad5b-d9cb-469f-a165-70867728950e", "1f8fad5b-d9cb-469f-a165-70867728950e"];
     c.upload(ids[0], &wav);
-    for uid in &ids[1..] {
-        c.upload(uid, &jpg);
-    }
+    c.upload(ids[1], &jpg);
 
     // 音声も写真も無いと断る
     let mut body = json!({
@@ -233,10 +226,7 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(status, 400, "{err}");
     // 音声と位置がそろっているので、すぐに処理する
     body["audio"] = json!({"upload": ids[0], "name": "ZOOM0001.WAV"});
-    body["photos"] = json!([{
-        "original": {"upload": ids[1], "name": "IMG_0001.HEIC"},
-        "large": {"upload": ids[2]}, "small": {"upload": ids[3]}, "w": 64, "h": 48
-    }]);
+    body["photos"] = json!([{"original": {"upload": ids[1], "name": "IMG_0001.HEIC"}}]);
     let (status, created) = c.json("POST", "/admin/api/recordings", Some(body));
     assert_eq!((status, &created["status"]), (201, &json!("processing")), "{created}");
     let id = created["id"].as_str().unwrap().to_string();
@@ -267,7 +257,11 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(f["geometry"]["coordinates"], json!([98.9216, 18.8048]));
     assert_eq!(f["properties"]["tags"], json!(["dawn", "鳥"]));
     assert_eq!(f["properties"]["en"], rec["en"]);
-    assert_eq!(f["properties"]["photos"][0]["thumb"], format!("photos/{id}-0-s.jpg"));
+    // 縮小版はサーバーが原本から作る（WebP、名前に版）。小さい写真は大きくしない
+    assert_eq!(
+        f["properties"]["photos"][0],
+        json!({"src": format!("photos/{id}-0-v1.webp"), "thumb": format!("photos/{id}-0-v1-s.webp"), "w": 64, "h": 48})
+    );
     let mp3 = public.join(format!("audio/{id}.mp3"));
     let loud = mastering::measure(&mp3, &[]).unwrap();
     assert!((loud.i.unwrap() + 23.0).abs() < 1.5, "{loud:?}");
@@ -278,7 +272,7 @@ fn upload_master_publish_edit_delete() {
     assert_eq!(res.headers().get("cache-control").unwrap(), "private, no-store");
     // ディレクトリへの転送はしない（前置きの /admin/preview が落ちた先へ飛ぶので）
     assert_eq!(c.json("GET", "/admin/preview/audio", None).0, 404);
-    assert!(public.join(format!("photos/{id}-0.jpg")).exists());
+    assert!(public.join(format!("photos/{id}-0-v1.webp")).exists());
     // 録ったままの MP3（raw）：頭も終わりも切らず、音量も変えない（24bit の整数の原本なので下げない）
     let props = wait_raw(&public, &id);
     assert_eq!(
@@ -369,8 +363,8 @@ fn upload_master_publish_edit_delete() {
     let public_files = [
         format!("audio/{id}.mp3"),
         format!("audio/{id}.raw.mp3"),
-        format!("photos/{id}-0.jpg"),
-        format!("photos/{id}-0-s.jpg"),
+        format!("photos/{id}-0-v1.webp"),
+        format!("photos/{id}-0-v1-s.webp"),
     ];
     let visibility = format!("/admin/api/recordings/{id}/visibility");
     let (status, view) = c.json("PUT", &visibility, Some(json!({"hidden": true})));
@@ -385,24 +379,15 @@ fn upload_master_publish_edit_delete() {
         serde_json::from_slice(&std::fs::read(originals.join(&id).join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["hidden"], true);
     // 公開をやめている間に足した写真も、公開ディレクトリではなく _unlisted に置く。一覧には出さない
-    let more = [
-        "4f8fad5b-d9cb-469f-a165-70867728950e",
-        "5f8fad5b-d9cb-469f-a165-70867728950e",
-        "6f8fad5b-d9cb-469f-a165-70867728950e",
-    ];
-    for uid in &more {
-        c.upload(uid, &jpg);
-    }
+    let more = "4f8fad5b-d9cb-469f-a165-70867728950e";
+    c.upload(more, &jpg);
     let (status, view) = c.json(
         "POST",
         &format!("/admin/api/recordings/{id}/photos"),
-        Some(json!({"photos": [{
-            "original": {"upload": more[0], "name": "IMG_0002.HEIC"},
-            "large": {"upload": more[1]}, "small": {"upload": more[2]}, "w": 64, "h": 48
-        }]})),
+        Some(json!({"photos": [{"original": {"upload": more, "name": "IMG_0002.HEIC"}}]})),
     );
     assert_eq!((status, &view["photos"][1]["position"]), (200, &json!(1)), "{view}");
-    for rel in [format!("photos/{id}-1.jpg"), format!("photos/{id}-1-s.jpg")] {
+    for rel in [format!("photos/{id}-1-v1.webp"), format!("photos/{id}-1-v1-s.webp")] {
         assert!(!public.join(&rel).exists() && unlisted.join(&rel).exists(), "{rel}");
         assert_eq!(c.json("GET", &format!("/admin/preview/{rel}"), None).0, 200, "{rel}");
     }
@@ -415,7 +400,9 @@ fn upload_master_publish_edit_delete() {
     assert_eq!((&props["id"], &props["raw"]), (&json!(id), &json!(format!("audio/{id}.raw.mp3"))));
     let props = &read_index(&public)["features"][0]["properties"];
     assert_eq!(props["photos"].as_array().unwrap().len(), 2, "{props}");
-    for rel in public_files.iter().chain([&format!("photos/{id}-1.jpg"), &format!("photos/{id}-1-s.jpg")]) {
+    for rel in
+        public_files.iter().chain([&format!("photos/{id}-1-v1.webp"), &format!("photos/{id}-1-v1-s.webp")])
+    {
         assert!(public.join(rel).exists() && !unlisted.join(rel).exists(), "{rel}");
         assert_eq!(c.json("GET", &format!("/{rel}"), None).0, 200, "{rel}");
     }
@@ -432,6 +419,126 @@ fn upload_master_publish_edit_delete() {
     }
     assert!(!originals.join(&id).exists());
     assert_eq!(std::fs::read_dir(originals.join("_deleted")).unwrap().count(), 1);
+}
+
+/// JPEG の先頭（SOI の後）に EXIF（向き 6 = 右に 90° 回して見る、GPS）を入れる。
+fn with_exif(jpg: &[u8]) -> Vec<u8> {
+    let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+    // IFD0：向きと GPS の IFD（38 バイト目）
+    tiff.extend_from_slice(&[2, 0]);
+    tiff.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+    tiff.extend_from_slice(&[0x25, 0x88, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
+    tiff.extend_from_slice(&[0, 0, 0, 0]);
+    // GPS IFD：版と緯度の N
+    tiff.extend_from_slice(&[2, 0]);
+    tiff.extend_from_slice(&[0, 0, 1, 0, 4, 0, 0, 0, 2, 2, 0, 0]);
+    tiff.extend_from_slice(&[1, 0, 2, 0, 2, 0, 0, 0, b'N', 0, 0, 0]);
+    tiff.extend_from_slice(&[0, 0, 0, 0]);
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(&tiff);
+    let len = (app1.len() + 2) as u16;
+    let mut out = jpg[..2].to_vec();
+    out.extend_from_slice(&[0xff, 0xe1]);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpg[2..]);
+    out
+}
+
+/// 縮小版はサーバーが原本から作る：向き（EXIF）を直し、EXIF・GPS は入れない。原本はそのまま残す。
+/// 読めない写真は断る。前の版（ブラウザで作った JPEG）の写真は、起動したときに作り直して前のファイルを消す
+#[test]
+fn photos_are_made_from_originals_on_the_server() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg が無いので飛ばす");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]);
+    let public = s.public_dir.clone();
+    let originals = s.originals_dir.clone();
+    let db_path = s.db_path();
+    let addr = serve(s, None);
+    let c = Client { base: format!("http://{addr}"), agent: agent() };
+    let plain = tmp.path().join("plain.jpg");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=64x48", "-frames:v", "1", plain.to_str().unwrap()]);
+    let jpg = tmp.path().join("exif.jpg");
+    std::fs::write(&jpg, with_exif(&std::fs::read(&plain).unwrap())).unwrap();
+    let uid = |n: u32| format!("{n:08x}-d9cb-469f-a165-70867728950e");
+
+    // 写真でないものは断る（何も残さない）
+    let txt = tmp.path().join("note.txt");
+    std::fs::write(&txt, "not a picture").unwrap();
+    c.upload(&uid(1), &txt);
+    let base = json!({"title": "向き", "sources": ["geophony"], "recorded_on": "2026-12-19", "lat": 35.0, "lon": 135.7});
+    let mut body = base.clone();
+    body["photos"] = json!([{"original": {"upload": uid(1), "name": "note.jpg"}}]);
+    let (status, err) = c.json("POST", "/admin/api/recordings", Some(body));
+    assert!(status == 400 && err["error"].as_str().unwrap().contains("note.jpg"), "{status} {err}");
+
+    c.upload(&uid(2), &jpg);
+    let mut body = base.clone();
+    body["photos"] = json!([{"original": {"upload": uid(2), "name": "IMG_0001.JPG"}}]);
+    let (status, view) = c.json("POST", "/admin/api/recordings", Some(body));
+    assert_eq!(status, 201, "{view}");
+    let id = view["id"].as_str().unwrap().to_string();
+    // 原本は送ったまま（EXIF も残る）
+    assert_eq!(std::fs::read(originals.join(&id).join("photo-0.jpg")).unwrap(), std::fs::read(&jpg).unwrap());
+    // 写真だけなので待ち。公開はしないが、縮小版は _unlisted ではなく公開の場所に作って、試聴のアドレスで見られる
+    let large = std::fs::read(public.join(format!("photos/{id}-0-v1.webp"))).unwrap();
+    let small = std::fs::read(public.join(format!("photos/{id}-0-v1-s.webp"))).unwrap();
+    for b in [&large, &small] {
+        assert_eq!(&b[8..12], b"WEBP");
+        let has = |w: &[u8]| b.windows(w.len()).any(|x| x == w);
+        assert!(!has(b"EXIF") && !has(b"Exif") && !has(b"XMP "), "メタデータが残っている");
+    }
+    // 64×48 を右に 90° 回すと 48×64（縦長なので、サムネイルは 4:3 に真ん中で切って 48×36）。管理画面の見本は小さい方
+    let size = |rel: String| {
+        let p = public.join(rel);
+        stdout_of(
+            "ffprobe",
+            &["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", p.to_str().unwrap()],
+        )
+        .trim()
+        .to_string()
+    };
+    assert_eq!(size(format!("photos/{id}-0-v1.webp")), "48,64");
+    assert_eq!(size(format!("photos/{id}-0-v1-s.webp")), "48,36");
+    assert_eq!(view["photos"][0]["thumb"], format!("preview/photos/{id}-0-v1-s.webp"), "{view}");
+
+    // 前の版の写真にする（ブラウザで作った JPEG の名前、版 0）。起動し直すと作り直し、前のファイルを消す
+    let legacy = [public.join(format!("photos/{id}-0.jpg")), public.join(format!("photos/{id}-0-s.jpg"))];
+    for f in &legacy {
+        std::fs::copy(&plain, f).unwrap();
+    }
+    for f in [format!("photos/{id}-0-v1.webp"), format!("photos/{id}-0-v1-s.webp")] {
+        std::fs::remove_file(public.join(f)).unwrap();
+    }
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE photos SET made = 0, width = 64, height = 48", []).unwrap();
+    drop(conn);
+    let c = Client {
+        base: format!("http://{}", serve(settings(tmp.path(), &[("FIELDREC_DEV_NO_AUTH", "1")]), None)),
+        agent: agent(),
+    };
+    let start = Instant::now();
+    loop {
+        let (_, list) = c.json("GET", "/admin/api/recordings", None);
+        let view = list.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).cloned().unwrap();
+        if view["photos"][0]["thumb"] == format!("preview/photos/{id}-0-v1-s.webp") && !legacy[0].exists() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "作り直さない: {view}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(legacy.iter().all(|f| !f.exists()));
+    assert_eq!(size(format!("photos/{id}-0-v1.webp")), "48,64");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let made: (i64, i64, i64) = conn
+        .query_row("SELECT made, width, height FROM photos", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    assert_eq!(made, (1, 48, 64));
+    assert_eq!(std::fs::read(originals.join(&id).join("photo-0.jpg")).unwrap(), std::fs::read(&jpg).unwrap());
 }
 
 /// 写真だけ（スマホから）や音声だけ（PC から）で登録し、もう一方を後から足す。
@@ -461,13 +568,10 @@ fn audio_and_photos_in_either_order() {
     let jpg = tmp.path().join("p.jpg");
     ffmpeg(&["-f", "lavfi", "-i", "color=c=green:s=64x48", "-frames:v", "1", jpg.to_str().unwrap()]);
     let uid = |n: u32| format!("{n:08x}-d9cb-469f-a165-70867728950e");
-    // 写真 1 枚（原本・大・小）を上げて、登録に渡す形にする
+    // 写真 1 枚（原本だけ）を上げて、登録に渡す形にする
     let photo = |n: u32| {
-        for k in 0..3 {
-            c.upload(&uid(n + k), &jpg);
-        }
-        json!({"original": {"upload": uid(n), "name": format!("IMG_{n}.HEIC")},
-               "large": {"upload": uid(n + 1)}, "small": {"upload": uid(n + 2)}, "w": 64, "h": 48})
+        c.upload(&uid(n), &jpg);
+        json!({"original": {"upload": uid(n), "name": format!("IMG_{n}.HEIC")}})
     };
     let base = json!({"title": "写真から", "sources": ["biophony"], "recorded_on": "2026-12-03"});
 
@@ -523,12 +627,7 @@ fn audio_and_photos_in_either_order() {
         "{view}"
     );
     // 合わせて 10 枚を超える分は断る（アップロードを確かめる前に）
-    let many: Vec<Value> = (0..10)
-        .map(|_| {
-            json!({"original": {"upload": uid(0x50)}, "large": {"upload": uid(0x50)},
-                                                  "small": {"upload": uid(0x50)}, "w": 1, "h": 1})
-        })
-        .collect();
+    let many: Vec<Value> = (0..10).map(|_| json!({"original": {"upload": uid(0x50)}})).collect();
     let (status, err) = c.json("POST", &bt("/photos"), Some(json!({"photos": many})));
     assert!(status == 400 && err["error"].as_str().unwrap().contains("10 枚"), "{status} {err}");
     // 位置を足すと、そろったので処理して公開する
@@ -541,8 +640,8 @@ fn audio_and_photos_in_either_order() {
     let index = read_index(&public);
     let f =
         index["features"].as_array().unwrap().iter().find(|f| f["properties"]["id"] == b.as_str()).unwrap();
-    assert_eq!(f["properties"]["photos"][1]["thumb"], format!("photos/{b}-1-s.jpg"));
-    assert!(public.join(format!("photos/{b}-1.jpg")).exists());
+    assert_eq!(f["properties"]["photos"][1]["thumb"], format!("photos/{b}-1-v1-s.webp"));
+    assert!(public.join(format!("photos/{b}-1-v1.webp")).exists());
     assert!(
         originals.join(&b).join("photo-0.heic").exists() && originals.join(&b).join("photo-1.heic").exists()
     );
@@ -560,7 +659,7 @@ fn audio_and_photos_in_either_order() {
         f.unwrap()["properties"]["photos"].clone()
     };
     let unlisted = originals.join("_unlisted");
-    let rels = |n: u32| [format!("photos/{b}-{n}.jpg"), format!("photos/{b}-{n}-s.jpg")];
+    let rels = |n: u32| [format!("photos/{b}-{n}-v1.webp"), format!("photos/{b}-{n}-v1-s.webp")];
     let (status, view) = c.json("DELETE", &bt("/photos/1"), None);
     assert_eq!((status, view["photos"].as_array().unwrap().len()), (200, 1), "{view}");
     assert_eq!(view["photos"][0]["position"], 0);

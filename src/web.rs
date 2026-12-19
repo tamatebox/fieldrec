@@ -24,6 +24,7 @@ use crate::auth::{self, Verifier};
 use crate::config::Settings;
 use crate::db::{self, MasterFile, Photo, Recording};
 use crate::mastering;
+use crate::photos;
 use crate::plan::{self, Overrides};
 use crate::profiles;
 use crate::publish::{
@@ -35,8 +36,6 @@ use crate::sources;
 
 /// 1 回のリクエストで受ける大きさ。Cloudflare の上限（100MB）より小さくする
 pub const CHUNK_MAX: u64 = 64 * 1024 * 1024;
-/// 写真（画面で縮小した JPEG）の上限
-const PHOTO_MAX: u64 = 20 * 1024 * 1024;
 
 const ADMIN_HTML: &str = include_str!("../web/admin/index.html");
 const ADMIN_JS: &str = include_str!("../web/admin/admin.js");
@@ -224,13 +223,10 @@ struct UploadRef {
     name: String,
 }
 
+/// 写真 1 枚：原本のアップロード。縮小版はサーバーが原本から作る（photos::make）
 #[derive(Deserialize)]
 struct PhotoInput {
     original: UploadRef,
-    large: UploadRef,
-    small: UploadRef,
-    w: i64,
-    h: i64,
 }
 
 /// 作成。音声と写真は、どちらか一方だけでもよい（もう一方は後から足す）
@@ -259,12 +255,6 @@ fn take_upload(st: &AppState, r: &UploadRef, label: &str) -> ApiResult<PathBuf> 
         Ok(m) if m.len() > 0 => Ok(p),
         _ => Err(bad(format!("{label}のアップロードが見つかりません"))),
     }
-}
-
-fn is_jpeg(path: &Path) -> bool {
-    use std::io::Read;
-    let mut b = [0u8; 3];
-    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b == [0xFF, 0xD8, 0xFF]
 }
 
 /// 移す。別のファイルシステムなら写してから消す。
@@ -310,31 +300,38 @@ fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// 受け取った写真 1 枚分（原本・大・小のアップロード）
+/// 受け取った写真 1 枚分：原本のアップロードと、そこから作った縮小版（アップロードの置き場所に作る）。
+/// 縮小版を公開の場所へ移さないまま終わったら（途中で断ったときなど）、捨てる
 struct PhotoParts<'a> {
     original: PathBuf,
     large: PathBuf,
     small: PathBuf,
+    size: photos::Size,
     input: &'a PhotoInput,
 }
 
-/// 写真のアップロードがそろっていて、縮小版が JPEG かを確かめる（画像は読まない）。
-fn check_photos<'a>(st: &AppState, photos: &'a [PhotoInput]) -> ApiResult<Vec<PhotoParts<'a>>> {
+impl Drop for PhotoParts<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.large);
+        let _ = std::fs::remove_file(&self.small);
+    }
+}
+
+/// 写真の原本のアップロードから縮小版を作る。写真として読めなければ断る。
+/// 1 枚ずつ作る（同時に展開するのは 1 枚だけ。photos::make）ので、DB のロックの外で呼ぶ
+fn make_photos<'a>(st: &AppState, input: &'a [PhotoInput]) -> ApiResult<Vec<PhotoParts<'a>>> {
     let mut out = Vec::new();
-    for p in photos {
+    for p in input {
         let original = take_upload(st, &p.original, "写真")?;
-        let large = take_upload(st, &p.large, "写真")?;
-        let small = take_upload(st, &p.small, "写真")?;
-        for f in [&large, &small] {
-            let len = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-            if !is_jpeg(f) || len > PHOTO_MAX {
-                return Err(bad(format!("写真の縮小版が JPEG ではありません: {}", p.original.name)));
-            }
-        }
-        if !(1..=10000).contains(&p.w) || !(1..=10000).contains(&p.h) {
-            return Err(bad("写真の大きさが正しくありません"));
-        }
-        out.push(PhotoParts { original, large, small, input: p });
+        let made = |ext: &str| {
+            let mut name = original.as_os_str().to_owned();
+            name.push(ext);
+            PathBuf::from(name)
+        };
+        let (large, small) = (made(".large.webp"), made(".small.webp"));
+        let size = photos::make(&original, &large, &small)
+            .map_err(|e| bad(format!("写真を読めません: {}（{e}）", p.original.name)))?;
+        out.push(PhotoParts { original, large, small, size, input: p });
     }
     Ok(out)
 }
@@ -352,7 +349,7 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
     if input.photos.len() > records::PHOTOS_MAX {
         return Err(too_many_photos());
     }
-    let photo_parts = check_photos(st, &input.photos)?;
+    let photo_parts = make_photos(st, &input.photos)?;
     if let Some(part) = &audio_part {
         mastering::probe(part).map_err(bad)?;
     }
@@ -375,7 +372,7 @@ fn create(st: &AppState, input: CreateInput) -> ApiResult<Value> {
         let file = format!("photo-{i}{}", records::safe_ext(&p.original.name));
         move_file(&parts.original, &folder.join(&file)).map_err(internal)?;
         move_public_photo(st, &id, position, &parts, false)?;
-        pics.push(Photo { position, file, name: clip(&p.original.name, 200), width: p.w, height: p.h });
+        pics.push(photo_of(position, file, &parts));
     }
     let now = db::now();
     // 音声と位置がそろっていれば、すぐに処理する。足りなければ、そろうまで待つ
@@ -425,8 +422,20 @@ fn move_public_photo(
     hidden: bool,
 ) -> ApiResult<()> {
     let dir = files_dir(&st.settings, hidden);
-    move_file(&parts.large, &dir.join(photo_rel(id, position, false))).map_err(internal)?;
-    move_file(&parts.small, &dir.join(photo_rel(id, position, true))).map_err(internal)
+    move_file(&parts.large, &dir.join(photo_rel(id, position, false, photos::VERSION))).map_err(internal)?;
+    move_file(&parts.small, &dir.join(photo_rel(id, position, true, photos::VERSION))).map_err(internal)
+}
+
+/// 登録する写真（原本のファイル名 file と、作った縮小版の大きさ）
+fn photo_of(position: i64, file: String, parts: &PhotoParts) -> Photo {
+    Photo {
+        position,
+        file,
+        name: clip(&parts.input.original.name, 200),
+        width: parts.size.width,
+        height: parts.size.height,
+        made: photos::VERSION,
+    }
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
@@ -475,7 +484,7 @@ fn admin_view(rec: &Recording, pics: &[Photo]) -> Value {
         "photos": pics.iter().map(|p| json!({
             "position": p.position,
             "name": p.name,
-            "thumb": format!("preview/{}", photo_rel(&rec.id, p.position, true)),
+            "thumb": format!("preview/{}", photo_rel(&rec.id, p.position, true, p.made)),
         })).collect::<Vec<_>>(),
     })
 }
@@ -768,6 +777,14 @@ async fn add_photos(
     let out = blocking(move || {
         let mut conn = db::open(&st.settings.db_path()).map_err(internal)?;
         let folder = st.settings.originals_dir.join(&id);
+        // 縮小版は時間がかかるので、書き込みロックを取る前に作る（数はロックの中で確かめ直す）
+        if db::get(&conn, &id).map_err(internal)?.is_none() {
+            return Err(not_found());
+        }
+        if db::photos(&conn, &id).map_err(internal)?.len() + input.photos.len() > records::PHOTOS_MAX {
+            return Err(too_many_photos());
+        }
+        let parts = make_photos(&st, &input.photos)?;
         let tx =
             conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
         // 置き場所は、ロックの中で読んだ公開をやめたかどうかで決める（set_visibility と同じロック）
@@ -776,7 +793,6 @@ async fn add_photos(
         if existing.len() + input.photos.len() > records::PHOTOS_MAX {
             return Err(too_many_photos());
         }
-        let parts = check_photos(&st, &input.photos)?;
         let mut position = next_photo_position(&folder, &existing).map_err(internal)?;
         for part in &parts {
             let p = part.input;
@@ -795,8 +811,7 @@ async fn add_photos(
                 return Err(internal(e));
             }
             move_public_photo(&st, &id, position, part, hidden)?;
-            let photo = Photo { position, file, name: clip(&p.original.name, 200), width: p.w, height: p.h };
-            db::insert_photo(&tx, &id, &photo).map_err(internal)?;
+            db::insert_photo(&tx, &id, &photo_of(position, file, part)).map_err(internal)?;
             position += 1;
         }
         tx.commit().map_err(internal)?;
@@ -1017,7 +1032,14 @@ mod tests {
         }
         assert_eq!(next_photo_position(folder, &[]).unwrap(), 4);
         // 原本のファイルが無くても、DB にある番号は避ける
-        let pic = Photo { position: 6, file: "photo-6.jpg".into(), name: String::new(), width: 1, height: 1 };
+        let pic = Photo {
+            position: 6,
+            file: "photo-6.jpg".into(),
+            name: String::new(),
+            width: 1,
+            height: 1,
+            made: 1,
+        };
         assert_eq!(next_photo_position(folder, &[pic]).unwrap(), 7);
     }
 

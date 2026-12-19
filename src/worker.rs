@@ -10,6 +10,9 @@
 //!
 //! 公開をやめた録音（hidden）の MP3 は publish::unlisted_dir に置く。置く場所は、置き換える直前に
 //! 書き込みロックの中で決める（作っている間に公開をやめたり戻したりしても、今の場所に置く）。
+//!
+//! 起動したときは、マスタリングの前に、縮小版の版（photos::VERSION）が古い写真を原本から作り直す
+//! （remake_photos）。写真の置き場所も同じように、書き込みロックの中で決める。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,9 +26,12 @@ use crate::analysis;
 use crate::config::Settings;
 use crate::db::{self, Recording};
 use crate::mastering::{self, CANCELLED};
+use crate::photos;
 use crate::plan;
 use crate::profiles;
-use crate::publish::{Publisher, audio_rel, files_dir, move_replacing, raw_rel, tmp_for};
+use crate::publish::{
+    Publisher, audio_rel, files_dir, move_replacing, photo_rel, raw_rel, remove_old_photo_files, tmp_for,
+};
 
 pub fn start(settings: Arc<Settings>, publisher: Arc<Publisher>) -> (Sender<String>, JoinHandle<()>) {
     let (tx, rx) = channel::<String>();
@@ -51,12 +57,91 @@ pub fn start(settings: Arc<Settings>, publisher: Arc<Publisher>) -> (Sender<Stri
 }
 
 fn run(rx: Receiver<String>, settings: &Settings, publisher: &Publisher) {
+    remake_photos(settings, publisher);
     // 送り手がすべて無くなったら終わる
     while let Ok(id) = rx.recv() {
         if let Err(e) = process(settings, publisher, &id) {
             eprintln!("処理に失敗した: {id}: {e}");
         }
     }
+}
+
+/// 縮小版の版が photos::VERSION より前の写真を、原本から 1 枚ずつ作り直す（起動したとき）。
+/// 録音ごとに、作り直した写真の版を DB に書いてから公開の一覧を書き直し、その後で前の版のファイルを消す
+/// （一覧が新しい名前を指すまでは、前の版で見えている）。作れなかった写真は前の版のまま残す（次の起動でまた試す）。
+pub fn remake_photos(settings: &Settings, publisher: &Publisher) {
+    let todo = match db::open(&settings.db_path()).and_then(|c| db::photos_made_before(&c, photos::VERSION)) {
+        Ok(t) => t,
+        Err(e) => return eprintln!("作り直す写真を読めない: {e}"),
+    };
+    if todo.is_empty() {
+        return;
+    }
+    eprintln!("写真の縮小版を作り直す（{} 枚）", todo.len());
+    let mut failed = 0;
+    // 録音ごと（photos_made_before は録音ごとにまとめて返す）
+    for group in todo.chunk_by(|a, b| a.0 == b.0) {
+        let id = &group[0].0;
+        let mut done = Vec::new();
+        for (_, pic) in group {
+            match remake_photo(settings, id, pic) {
+                Ok(true) => done.push(pic.position),
+                Ok(false) => {}
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("写真を作り直せなかった: {id} の {}: {e}", pic.file);
+                }
+            }
+        }
+        if done.is_empty() {
+            continue;
+        }
+        publisher.rebuild();
+        // 公開をやめる・戻す（ファイルを動かす）とぶつからないよう、同じ書き込みロックの中で消す
+        let removed = db::open(&settings.db_path()).map_err(|e| e.to_string()).and_then(|mut conn| {
+            let _tx =
+                conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            for &position in &done {
+                remove_old_photo_files(settings, id, position, photos::VERSION)
+                    .map_err(|e| format!("{id}-{position}: {e}"))?;
+            }
+            Ok(())
+        });
+        if let Err(e) = removed {
+            eprintln!("前の版の写真を消せなかった: {e}");
+        }
+    }
+    eprintln!("写真の縮小版を作り直した（{} 枚中、できなかったもの {failed} 枚）", todo.len());
+}
+
+/// 写真 1 枚の縮小版を原本から作り直し、今の置き場所に置いて版を書く。写真か録音がもう無ければ置かずに false
+fn remake_photo(settings: &Settings, id: &str, pic: &db::Photo) -> Result<bool, String> {
+    let src = settings.originals_dir.join(id).join(&pic.file);
+    let large = tmp_for(&settings.uploads_dir.join(format!("{id}-{}.large.webp", pic.position)));
+    let small = tmp_for(&settings.uploads_dir.join(format!("{id}-{}.small.webp", pic.position)));
+    let placed = photos::make(&src, &large, &small).and_then(|size| {
+        let mut conn = db::open(&settings.db_path()).map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        // 置き場所は、ロックの中で読んだ公開をやめたかどうかで決める（set_visibility と同じロック）。
+        // 消した写真・録音は置かない（消す処理も同じロックの中で、公開のファイルを消す）
+        let Some(rec) = db::get(&tx, id).map_err(|e| e.to_string())? else { return Ok(false) };
+        let dir = files_dir(settings, rec.hidden);
+        let pos = pic.position;
+        if !db::set_photo_made(&tx, id, pos, photos::VERSION, size.width, size.height)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        move_replacing(&large, &dir.join(photo_rel(id, pos, false, photos::VERSION)))
+            .map_err(|e| e.to_string())?;
+        move_replacing(&small, &dir.join(photo_rel(id, pos, true, photos::VERSION)))
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    });
+    let _ = std::fs::remove_file(&large);
+    let _ = std::fs::remove_file(&small);
+    placed
 }
 
 /// 原本から MP3 を作る。（出力の長さ、受領書）を返す。

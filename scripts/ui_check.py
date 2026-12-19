@@ -372,32 +372,14 @@ with sync_playwright() as p:
     check(near(dated["gps"], KLAT, KLON) and dated["date"] == "2026-11-20", "撮った日と位置を両方読める")
     check(read_exif(page, date_only) == {"gps": None, "date": "2026-11-21"}, "リトルエンディアンの EXIF から撮った日が読める")
 
-    # 写真の縮小：大きい写真は長い辺 1600（切らない）。サムネイルは形を 4:3〜200:130 に収めるよう真ん中で切り、高さ 300
-    sizes = page.evaluate("""async () => {
-      const out = {};
-      for (const [name, w, h] of [['wide', 3000, 2000], ['tall', 1500, 2000], ['tiny', 200, 300], ['hd', 4000, 2250]]) {
-        const c = new OffscreenCanvas(w, h);
-        const ctx = c.getContext('2d');
-        ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h);
-        const m = Math.min(w, h) / 5; // 真ん中の印（縮めても残る大きさ）
-        ctx.fillStyle = '#f00'; ctx.fillRect((w - m) / 2, (h - m) / 2, m, m);
-        const p = await preparePhoto(await c.convertToBlob({ type: 'image/png' }));
-        URL.revokeObjectURL(p.url);
-        const small = await createImageBitmap(p.small.blob);
-        const px = new OffscreenCanvas(small.width, small.height).getContext('2d');
-        px.drawImage(small, 0, 0);
-        const mid = px.getImageData(Math.floor(small.width / 2), Math.floor(small.height / 2), 1, 1).data;
-        out[name] = { large: [p.large.w, p.large.h], small: [small.width, small.height], midRed: mid[0] > 100 };
-        small.close();
-      }
-      return out;
-    }""")
-    check(sizes["wide"] == {"large": [1600, 1067], "small": [450, 300], "midRed": True}
-          and sizes["tall"] == {"large": [1200, 1600], "small": [400, 300], "midRed": True}
-          and sizes["hd"] == {"large": [1600, 900], "small": [462, 300], "midRed": True},
-          f"大きい写真は長い辺 1600 で切らず、サムネイルは高さ 300 で、縦長は 4:3、16:9 は 200:130 に真ん中を切る（{sizes}）")
-    check(sizes["tiny"]["small"] == [200, 150] and sizes["tiny"]["large"] == [200, 300],
-          f"小さい写真は大きくせず、4:3 に切るだけ（{sizes['tiny']}）")
+    # 写真は原本のまま送る。ブラウザで出せない写真（Safari 以外の HEIC など）は、見本の代わりに名前を出す
+    odd = WORK / "in/IMG_ODD.heic"
+    odd.write_bytes(b"\0\0\0\x18ftypheic not really")
+    page.set_input_files("input[name=photos]", str(odd))
+    page.wait_for_selector("#previews .noimg", timeout=10000)
+    check(page.inner_text("#previews .noimg") == "IMG_ODD.heic", "ブラウザで出せない写真は、見本の代わりにファイル名を出す")
+    page.click("#previews figure.new button")
+    check(page.locator("#previews figure").count() == 0 and page.evaluate("photos.length") == 0, "「×」で外せる")
     if dated_heic.exists():
         heic = read_exif(page, dated_heic)
         check(near(heic["gps"], KLAT, KLON) and heic["date"] == "2026-11-20", "HEIC の写真から位置と撮った日が読める")
@@ -834,6 +816,15 @@ with sync_playwright() as p:
     check(page.is_hidden("#audio-field") and page.is_visible("#photo-field")
           and page.locator("#previews figure.saved").count() == 1,
           "音声があれば音声の欄は隠し、写真は足せる（登録した写真も出る）")
+    # 縮小版はサーバーが原本（3000×2000）から作る：長い辺 1600 の WebP と、高さ 300 のサムネイル
+    made = page.evaluate("""async () => {
+      const img = document.querySelector('#previews figure.saved img');
+      await img.decode();
+      const big = await createImageBitmap(await (await fetch(img.src.replace('-s.webp', '.webp'))).blob());
+      return { src: img.getAttribute('src'), thumb: [img.naturalWidth, img.naturalHeight], large: [big.width, big.height] };
+    }""")
+    check(made["src"].endswith("-0-v1-s.webp") and made["thumb"] == [450, 300] and made["large"] == [1600, 1067],
+          f"写真の縮小版はサーバーが作る（WebP、長い辺 1600、サムネイルは高さ 300）{made}")
     page.click("#tab-sound-button")
     check(page.is_visible("#mastering") and page.is_hidden("#tab-info") and page.is_visible("#plan-save")
           and page.is_hidden("#submit") and page.is_visible("#savebar-hint"),
@@ -1137,7 +1128,7 @@ with sync_playwright() as p:
     page.once("dialog", lambda d: d.accept())
     page.locator("#previews figure.saved button").first.click()
     page.wait_for_function("!busy && document.querySelectorAll('#previews figure.saved').length === 1")
-    check("-2-s.jpg" in page.get_attribute("#head-photo img", "src"),
+    check("-2-v1-s.webp" in page.get_attribute("#head-photo img", "src"),
           "ほかの画面で消していた写真も欄から外れ、1 枚目が消えると次の写真が見出しになる")
     errors[seen:] = [e for e in errors[seen:] if "404" not in e]  # 上の 404 は狙ったもの
 

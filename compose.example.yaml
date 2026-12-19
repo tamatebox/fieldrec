@@ -24,7 +24,8 @@ services:
       - ./originals:/originals
       # 公開する静的ファイル（MP3・写真が増えていく）
       - ./public:/public
-    mem_limit: 256m
+    # 写真の縮小（ffmpeg）は 24MP の HEIC で 165MB ほど使う。1 枚ずつ作る
+    mem_limit: 768m
     cpus: 2
     security_opt:
       - no-new-privileges:true
