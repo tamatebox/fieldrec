@@ -790,6 +790,47 @@ with sync_playwright() as p:
       sheet: document.querySelector('#panel').getBoundingClientRect().top })""", lonlat)
     ok = abs(tap["y"] - 720) < 2 and 0 < geo["point"] < geo["sheet"]
     check(ok, "スマホで地図の下のほうの点を押して開いても、点はシートに隠れない" + ("" if ok else f" {tap} {geo}"))
+    # スマホで詳細や一覧が出ているとき、点の無い所の地図を押すと、地図だけに戻る
+    empty = """() => { const r = document.querySelector('#map').getBoundingClientRect();
+      for (let y = 120; y < r.height - 40; y += 20) for (let x = 40; x < r.width - 40; x += 40)
+        if (!map.queryRenderedFeatures([x, y], { layers: ['clusters', 'points'] }).length) return { x, y: r.top + y };
+      return null; }"""
+    spot = mp.evaluate(empty)
+    mp.touchscreen.tap(spot["x"], spot["y"])
+    mp.wait_for_selector("#panel", state="hidden", timeout=5000)
+    check(mp.is_hidden("#detail") and not mp.evaluate("listOpen"), "スマホで詳細が出ているとき、地図を押すと地図だけに戻る")
+    mp.click("#list-toggle")
+    mp.wait_for_selector(".card")
+    mp.wait_for_function("map.getCanvas().clientHeight < innerHeight")
+    mp.wait_for_timeout(500)
+    spot = mp.evaluate(empty)
+    mp.touchscreen.tap(spot["x"], spot["y"])
+    mp.wait_for_selector("#panel", state="hidden", timeout=5000)
+    check(not mp.evaluate("listOpen"), "スマホで一覧が出ているとき、地図を押すと地図だけに戻る")
+    # 動きを減らす設定（地図はすぐ動く）でも、点を押すと詳細が開いたままになる。一覧が出ているときも同じ
+    mp.emulate_media(reduced_motion="reduce")
+    mp.wait_for_function("map.getCanvas().clientHeight === innerHeight")
+    for listed in (False, True):
+        if listed:
+            mp.click("#list-toggle")
+            mp.wait_for_selector(".card")
+            mp.wait_for_function("map.getCanvas().clientHeight < innerHeight")
+        mp.evaluate("""([lon, lat]) => {
+          map.jumpTo({ center: [lon, lat] });
+          const w = map.getCanvas().clientWidth;
+          map.jumpTo({ center: map.unproject([w / 2 + (w / 2 - 95), map.getCanvas().clientHeight / 2 - 80]) });
+        }""", lonlat)
+        mp.wait_for_timeout(800)
+        tap = mp.evaluate("""([lon, lat]) => { const p = map.project([lon, lat]);
+          return { x: p.x, y: document.querySelector('#map').getBoundingClientRect().top + p.y }; }""", lonlat)
+        mp.touchscreen.tap(tap["x"], tap["y"])
+        mp.wait_for_timeout(800)
+        check(mp.is_visible("#detail") and mp.evaluate("selected") is not None,
+              f"動きを減らす設定でも、点を押すと詳細が開いたままになる（{'一覧から' if listed else '地図だけから'}）")
+        mp.get_by_role("button", name="地図へ戻る").click()
+        mp.wait_for_selector("#panel", state="hidden")
+        mp.wait_for_function("map.getCanvas().clientHeight === innerHeight")
+    mp.emulate_media(reduced_motion="no-preference")
 
     # 管理画面もスマホの幅で：主な音のボタンは 2 つずつ 2 行で、名前が途中で折れない。保存のボタンは下に見えている
     ma = m.new_page()

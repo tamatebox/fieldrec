@@ -229,6 +229,15 @@ function initMap() {
   for (const ev of ['mousedown', 'touchstart', 'wheel', 'dragstart']) map.on(ev, stopSpin);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) spin(); });
 
+  // スマホ（シートが地図の下半分を覆う）では、点の無い所を押すと詳細と一覧を閉じて地図だけにする（× と同じ。
+  // 再生は続ける）。点やまとまりを押したときは下の動き。引いて動かしたときは click にならない。
+  // 点やまとまりの動き（詳細を開く・地図を動かす）より先に決める（動きを減らす設定では easeTo がすぐ動き、
+  // 押した所から点がずれるので、後で見ると点の無い所に見えて、開いた詳細を閉じてしまう）
+  map.on('click', (e) => {
+    if (!NARROW.matches || $('#panel').hidden) return;
+    if (map.queryRenderedFeatures(e.point, { layers: ['clusters', 'points'] }).length) return;
+    toMap();
+  });
   map.on('click', 'clusters', async (e) => {
     const f = e.features[0];
     const zoom = await map.getSource('rec').getClusterExpansionZoom(f.properties.cluster_id);
@@ -543,7 +552,7 @@ function close() {
   renderDock();
 }
 
-// 詳細の ×：詳細も一覧も閉じて、地図だけに戻る
+// 詳細の ×（スマホでは点の無い所の地図を押しても）：詳細も一覧も閉じて、地図だけに戻る
 function toMap() {
   close();
   if (listOpen) setListOpen(false);
