@@ -35,6 +35,7 @@ const ADMIN = (() => {
 })();
 // 一覧と詳細を下のシートに出す幅（style.css の @media (max-width: 720px) と同じ）
 const NARROW = matchMedia('(max-width: 720px)');
+const TAP_WAIT = 300; // 地図を 1 回たたいたと決めるまで待つ（ms）。2 回目が来れば、たたいて寄る操作
 
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
@@ -232,12 +233,21 @@ function initMap() {
   // スマホ（シートが地図の下半分を覆う）では、点の無い所を押すと詳細と一覧を閉じて地図だけにする（× と同じ。
   // 再生は続ける）。点やまとまりを押したときは下の動き。引いて動かしたときは click にならない。
   // 点やまとまりの動き（詳細を開く・地図を動かす）より先に決める（動きを減らす設定では easeTo がすぐ動き、
-  // 押した所から点がずれるので、後で見ると点の無い所に見えて、開いた詳細を閉じてしまう）
+  // 押した所から点がずれるので、後で見ると点の無い所に見えて、開いた詳細を閉じてしまう）。
+  // 閉じるのは TAP_WAIT 待ってから。その間に次に触れたり地図が動き出したりしたら（2 回たたいて寄る・
+  // たたいてから引いて寄る・指 2 本で寄る）、閉じない（スマホの OS の 1 回タップと同じ考え方）
+  let tapTimer = 0;
+  const cancelTap = () => { clearTimeout(tapTimer); tapTimer = 0; };
   map.on('click', (e) => {
+    cancelTap();
     if (!NARROW.matches || $('#panel').hidden) return;
     if (map.queryRenderedFeatures(e.point, { layers: ['clusters', 'points'] }).length) return;
-    toMap();
+    tapTimer = setTimeout(() => {
+      tapTimer = 0;
+      if (!$('#panel').hidden) toMap();
+    }, TAP_WAIT);
   });
+  for (const ev of ['touchstart', 'mousedown', 'movestart', 'zoomstart']) map.on(ev, cancelTap);
   map.on('click', 'clusters', async (e) => {
     const f = e.features[0];
     const zoom = await map.getSource('rec').getClusterExpansionZoom(f.properties.cluster_id);
