@@ -112,24 +112,51 @@ body:has(.maplibregl-compact-show) :is(.corner, body > .lang) { visibility: hidd
    左下の拡大・縮小のボタン（幅 48px ほど）を除いた所の真ん中（タブレットの幅でボタンにかからないように） */
 .dock {
   position: fixed; left: 50%; bottom: calc(32px + env(safe-area-inset-bottom)); transform: translateX(-50%);
-  width: min(360px, calc(100% - 24px)); display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 8px;
-  background: var(--panel); border-radius: 999px; box-shadow: 0 2px 10px rgba(0, 0, 0, .18);
+  width: min(360px, calc(100% - 24px)); display: grid; padding: 6px 6px 0 8px;
+  background: var(--panel); border-radius: 18px; box-shadow: 0 2px 10px rgba(0, 0, 0, .18);
   -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
 }
 .panel-open .dock {
   left: calc((100% - var(--panel-w) + 24px) / 2); width: min(360px, calc(100% - var(--panel-w) - 84px));
 }
 .dock audio { display: none; } /* 隠しても鳴る */
+.dock-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .dock-play {
   flex: none; width: 32px; height: 32px; border: 0; border-radius: 50%; background: var(--fg); color: #fff;
   font-size: 12px; line-height: 1; padding: 0;
 }
+.dock-skip {
+  flex: none; width: 34px; height: 32px; border: 0; border-radius: 50%; background: none; padding: 0;
+  font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.dock-skip:hover { background: var(--line); }
 .dock-title {
-  flex: 1; min-width: 0; border: 0; background: none; padding: 4px 0; text-align: left; font-size: 14px; font-weight: 600;
+  flex: 1; min-width: 0; border: 0; background: none; padding: 4px 0 4px 4px; text-align: left; font-size: 14px; font-weight: 600;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.dock-time { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.dock-time { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; padding-right: 8px; }
 .dock .close { padding: 0 8px 2px 4px; }
+/* シークバー。見た目は細い線だが、指で押せる高さは 44px 取る。
+   iPhone の Safari は、つまみの枠の中を押したときだけドラッグを始める（線を押しても動かない）ので、
+   WebKit のつまみは透明な 28×44px の枠にして、真ん中に 14px の丸を描く */
+.dock-seek {
+  flex: 1; min-width: 0; height: 44px; margin: 0 4px; background: none; cursor: pointer;
+  -webkit-appearance: none; appearance: none;
+}
+.dock-seek:disabled { cursor: default; opacity: .4; }
+.dock-seek::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--line); }
+.dock-seek::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line); }
+.dock-seek::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--fg); }
+.dock-seek::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; width: 28px; height: 44px; margin-top: -20px; border: 0;
+  background: radial-gradient(circle, var(--fg) 7px, transparent 7.5px);
+}
+.dock-seek::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: var(--fg); }
+.dock-seek:focus-visible { outline: none; }
+.dock-seek:focus-visible::-webkit-slider-thumb {
+  background: radial-gradient(circle, var(--fg) 7px, rgba(31, 35, 40, .3) 7.5px 10px, transparent 10.5px);
+}
+.dock-seek:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 3px rgba(31, 35, 40, .3); }
 
 /* 点に乗せたときの小さな表示 */
 .peek .maplibregl-popup-content {
@@ -154,7 +181,7 @@ body:has(.maplibregl-compact-show) :is(.corner, body > .lang) { visibility: hidd
      シートを開いている間は、シートの上（出典より上）に出す */
   .dock, .panel-open .dock { left: 50%; width: calc(100% - 24px); bottom: calc(44px + env(safe-area-inset-bottom)); }
   .panel-open .dock { bottom: calc(46vh + 34px); }
-  .dock-open .list-toggle { bottom: calc(100px + env(safe-area-inset-bottom)); }
+  .dock-open .list-toggle { bottom: calc(140px + env(safe-area-inset-bottom)); }
   .maplibregl-ctrl-bottom-left .maplibregl-ctrl-group { display: none; } /* 指で拡大できる */
   .gallery .photo { max-height: 32vh; }
   /* 詳細は、タイトルと再生を写真より先に出す（写真の枚数・画面の高さ・タイトルの長さによらず、
