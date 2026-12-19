@@ -35,6 +35,15 @@ def check(ok: bool, what: str) -> None:
         failures.append(what)
 
 
+# 一覧の行（.item-link）を押して、編集の画面が開くまで待つ。開くのは hashchange が届いてからなので、
+# 待たずに写真を選ぶなどすると、まだ出ている「新しく足す」のフォームに入ってしまう
+def open_edit(link) -> None:
+    page = link.page
+    rid = link.get_attribute("href").split("/edit/")[-1]
+    link.click()
+    page.wait_for_function(f"editing === {rid!r} && !document.querySelector('#record-head').hidden", timeout=15000)
+
+
 # 下のプレーヤー（#dock）が、sel のどれか（見えているもの）に重なっているか。
 # 見えているかは計算したスタイルと幅で見る（position: fixed の要素は offsetParent が null なので使えない。
 # 祖先が display: none なら幅が 0 になる）
@@ -362,6 +371,33 @@ with sync_playwright() as p:
     dated = read_exif(page, dated_jpg)
     check(near(dated["gps"], KLAT, KLON) and dated["date"] == "2026-11-20", "撮った日と位置を両方読める")
     check(read_exif(page, date_only) == {"gps": None, "date": "2026-11-21"}, "リトルエンディアンの EXIF から撮った日が読める")
+
+    # 写真の縮小：大きい写真は長い辺 1600（切らない）。サムネイルは形を 4:3〜200:130 に収めるよう真ん中で切り、高さ 300
+    sizes = page.evaluate("""async () => {
+      const out = {};
+      for (const [name, w, h] of [['wide', 3000, 2000], ['tall', 1500, 2000], ['tiny', 200, 300], ['hd', 4000, 2250]]) {
+        const c = new OffscreenCanvas(w, h);
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h);
+        const m = Math.min(w, h) / 5; // 真ん中の印（縮めても残る大きさ）
+        ctx.fillStyle = '#f00'; ctx.fillRect((w - m) / 2, (h - m) / 2, m, m);
+        const p = await preparePhoto(await c.convertToBlob({ type: 'image/png' }));
+        URL.revokeObjectURL(p.url);
+        const small = await createImageBitmap(p.small.blob);
+        const px = new OffscreenCanvas(small.width, small.height).getContext('2d');
+        px.drawImage(small, 0, 0);
+        const mid = px.getImageData(Math.floor(small.width / 2), Math.floor(small.height / 2), 1, 1).data;
+        out[name] = { large: [p.large.w, p.large.h], small: [small.width, small.height], midRed: mid[0] > 100 };
+        small.close();
+      }
+      return out;
+    }""")
+    check(sizes["wide"] == {"large": [1600, 1067], "small": [450, 300], "midRed": True}
+          and sizes["tall"] == {"large": [1200, 1600], "small": [400, 300], "midRed": True}
+          and sizes["hd"] == {"large": [1600, 900], "small": [462, 300], "midRed": True},
+          f"大きい写真は長い辺 1600 で切らず、サムネイルは高さ 300 で、縦長は 4:3、16:9 は 200:130 に真ん中を切る（{sizes}）")
+    check(sizes["tiny"]["small"] == [200, 150] and sizes["tiny"]["large"] == [200, 300],
+          f"小さい写真は大きくせず、4:3 に切るだけ（{sizes['tiny']}）")
     if dated_heic.exists():
         heic = read_exif(page, dated_heic)
         check(near(heic["gps"], KLAT, KLON) and heic["date"] == "2026-11-20", "HEIC の写真から位置と撮った日が読める")
@@ -408,7 +444,7 @@ with sync_playwright() as p:
     page.click(".tabs a[data-view=pending]")
     check(page.evaluate("listAudio.paused"), "▶ で鳴らしたまま「未公開」へ移ると止める（未公開には止めるボタンが無い）")
     page.click(".tabs a[data-view=published]")
-    published.locator(".item .item-link").click()
+    open_edit(published.locator(".item .item-link"))
     check(page.url.endswith(f"#/edit/{rid}") and page.is_visible("#view-form") and page.is_visible("#back")
           and page.inner_text("#form-title") == "夜明けの森" and "公開中" in page.inner_text("#head-tags"),
           "一覧の行を押すと、その録音の編集の画面になる（見出しにタイトルと状態、一覧へ戻るリンクがある）")
@@ -572,8 +608,10 @@ with sync_playwright() as p:
     check(pub.is_hidden("#panel") and pub.is_visible("#dock") and pub.evaluate(f"!{dock_audio}.paused"),
           "詳細の × で地図に戻っても鳴り続ける")
     pub.click("#dock .dock-play")
-    pub.wait_for_function(f"{dock_audio}.paused")
-    check(pub.get_attribute("#dock .dock-play", "aria-label") == "再生", "プレーヤーで一時停止できる")
+    # paused はすぐ true になり、ボタンを替える pause のイベントは後から届くので、ボタンが替わるまで待つ
+    pub.wait_for_function(f"{dock_audio}.paused && document.querySelector('#dock .dock-play').getAttribute('aria-label') === '再生'",
+                          timeout=5000)
+    check(pub.evaluate(f"{dock_audio}.paused"), "プレーヤーで一時停止できる")
     pub.click("#dock .dock-stop")
     check(pub.is_hidden("#dock") and pub.locator("audio").count() == 0, "プレーヤーの × で止めて消える")
     # 鳴らしていない詳細を閉じても、プレーヤーは出ない
@@ -792,7 +830,7 @@ with sync_playwright() as p:
     ma.close()
 
     # ---- 管理画面：編集の「音」で聴く・マスタリングの上書き・仕上げ版・ダウンロード ----
-    published.locator(".item .item-link").click()
+    open_edit(published.locator(".item .item-link"))
     check(page.is_hidden("#audio-field") and page.is_visible("#photo-field")
           and page.locator("#previews figure.saved").count() == 1,
           "音声があれば音声の欄は隠し、写真は足せる（登録した写真も出る）")
@@ -1006,7 +1044,7 @@ with sync_playwright() as p:
     check("音声待ち" in item_a.locator(".status").inner_text() and page.inner_text("#count-pending") == "1",
           "写真だけで登録すると、未公開の一覧に音声待ちと出る")
     check(item_a.locator(".play").count() == 0, "音声が無いうちは、一覧に ▶ を出さない")
-    item_a.locator(".item-link").click()
+    open_edit(item_a.locator(".item-link"))
     check(page.is_visible("#audio-field") and "音声待ち" in page.inner_text("#waiting")
           and "音声待ち" in page.inner_text("#head-tags"), "待ちの録音の編集では音声を足せ、見出しにも待ちと出る")
     page.click("#tab-sound-button")
@@ -1045,7 +1083,7 @@ with sync_playwright() as p:
     item_b = page.locator("#pending-list .item", has_text="音声が先")
     check("位置待ち" in item_b.locator(".status").inner_text() and item_b.locator(".noimg").inner_text() == "写真なし",
           "音声だけで登録すると、未公開の一覧に位置待ちと出て、写真の所に「写真なし」の印が出る")
-    item_b.locator(".item-link").click()
+    open_edit(item_b.locator(".item-link"))
     check(page.is_hidden("#audio-field"), "音声があれば、待ちでも音声の欄は出さない")
     page.click("#tab-sound-button")
     check(page.is_hidden("#mastering") and page.is_visible("#listen") and page.is_hidden("#mp3-field"),
@@ -1066,7 +1104,7 @@ with sync_playwright() as p:
     # ---- 管理画面：登録した写真を 1 枚ずつ消す ----
     photos_of = ("(t) => fetch('api/recordings').then((r) => r.json())"
                  ".then((l) => l.find((r) => r.title === t).photos.map((p) => p.position))")
-    item_b.locator(".item-link").click()
+    open_edit(item_b.locator(".item-link"))
     page.set_input_files("input[name=photos]", str(dated_jpg))
     page.wait_for_selector("#previews figure.new")
     page.fill("input[name=place]", "入れかけの場所")
@@ -1087,12 +1125,12 @@ with sync_playwright() as p:
     page.get_by_role("button", name="情報を保存").click()
     page.wait_for_function("document.querySelector('#message').textContent.includes('保存しました')", timeout=60000)
     check(page.evaluate(photos_of, "音声が先") == [1], "消した後に足した写真は、消した番号を使い回さない")
-    item_b.locator(".item-link").click()
+    open_edit(item_b.locator(".item-link"))
     page.set_input_files("input[name=photos]", str(dated_jpg))
     page.wait_for_selector("#previews figure.new")
     page.get_by_role("button", name="情報を保存").click()
     page.wait_for_function("!busy && !editing", timeout=60000)
-    item_b.locator(".item-link").click()
+    open_edit(item_b.locator(".item-link"))
     # ほかの画面で 1 枚目を先に消していた：「×」は 404 になるが、読み直して残りの写真だけにする
     page.evaluate("fetch(`api/recordings/${editing}/photos/1`, { method: 'DELETE' }).then((r) => r.status)")
     seen = len(errors)
@@ -1165,7 +1203,7 @@ with sync_playwright() as p:
     page.click("#no-en")
     page.screenshot(path=str(SHOTS / "admin-published.png"), full_page=True)
 
-    item_c.locator(".item-link").click()
+    open_edit(item_c.locator(".item-link"))
     page.click("#tab-sound-button")
     sug = page.evaluate("items.find((r) => r.title === '風の端').suggestion")
     check(bool(sug) and sug["trim_start"] is not None and sug["trim_end"] is not None, f"切る候補が出る（{sug}）")
@@ -1189,7 +1227,7 @@ with sync_playwright() as p:
     # 画面を移ると、隠れるプレーヤーは止める。同じ録音に戻ると、入れかけの値は残る
     item_c.locator(".play").click()
     page.wait_for_function("!listAudio.paused")
-    item_c.locator(".item-link").click()
+    open_edit(item_c.locator(".item-link"))
     check(page.evaluate("listAudio.paused"), "一覧から編集へ移ると、一覧の ▶ の再生を止める")
     page.click("#tab-sound-button")
     page.locator("#orig-audio").evaluate("(a) => a.play()")
@@ -1197,7 +1235,7 @@ with sync_playwright() as p:
     page.click("#back")
     check(page.is_visible("#view-published") and page.evaluate("document.querySelector('#orig-audio').paused"),
           "編集から一覧へ移ると、原本の再生を止める")
-    item_c.locator(".item-link").click()
+    open_edit(item_c.locator(".item-link"))
     page.fill("input[name=trim_start]", "")
     page.go_back()
     page.go_forward()
@@ -1223,7 +1261,7 @@ with sync_playwright() as p:
     bid = item_b.get_attribute("data-id")
     src = WORK / "data" / page.evaluate(f"items.find((r) => r.id === '{bid}').original")
     away = src.with_name(src.name + ".away")
-    item_b.locator(".item-link").click()
+    open_edit(item_b.locator(".item-link"))
     page.click("#tab-sound-button")
     # 原本を隠すのは、「音」のプレーヤーが原本を読み終えてから（後で読みに行くと 404 になる）
     page.wait_for_function("document.querySelector('#orig-audio').readyState >= 1", timeout=20000)
@@ -1248,7 +1286,7 @@ with sync_playwright() as p:
     wid_c = item_c.get_attribute("data-id")
     # 公開をやめる：「情報」のいちばん下から。未公開の一覧に「非公開」の印で移り、公開ページから消える。戻すと元に戻る
     page.click(".tabs a[data-view=published]")
-    item_c.locator(".item-link").click()
+    open_edit(item_c.locator(".item-link"))
     page.click("#tab-info-button")
     check(page.is_visible("#visibility") and page.inner_text("#visibility-toggle") == "公開をやめる",
           "公開中の録音の「情報」に「公開をやめる」が出る")
@@ -1284,7 +1322,7 @@ with sync_playwright() as p:
     # ページの fetch で 404 を取ると、画面のエラー（コンソール）に数えられるので、ページの外から聞く
     gone = pub.request.get(f"{BASE}/audio/{wid_c}.mp3").status
     check(gone == 404, f"公開をやめた録音の MP3 は、公開ページのアドレスでは聴けない（{gone}）")
-    hidden_item.locator(".item-link").click()
+    open_edit(hidden_item.locator(".item-link"))
     page.click("#visibility-toggle")
     page.wait_for_function("document.querySelector('#message').textContent.includes('を公開しました')")
     check(page.inner_text("#visibility-toggle") == "公開をやめる" and "公開中" in page.inner_text("#head-tags"),

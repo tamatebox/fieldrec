@@ -9,7 +9,13 @@
 
 const CHUNK = 32 * 1024 * 1024; // Cloudflare の上限（100MB）より小さく
 const LARGE = 1600;
-const SMALL = 480;
+// サムネイルを出す枠は、どれも横長で真ん中を切り抜いて埋める（object-fit: cover）。形は 4:3（公開ページの一覧
+// 96×72・詳細の 64×48・管理画面）から 200:130（地図の点）まで。サムネイルはこの形の範囲からはみ出す分だけ
+// 真ん中で切り（縦長や正方形は 4:3 に、それより横長は 200:130 に）、高さ 300 にする（幅 400〜462）。
+// どの枠でも見える所は切らないときと同じで、地図の点の枠を 2 倍の画面で（400×260）、一覧の枠を 3 倍の画面で
+// （288×216）埋められる
+const SMALL_H = 300;
+const SMALL_RATIO = [4 / 3, 200 / 130];
 const PHOTOS_MAX = 10;
 const STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const ID = /^\d{8}-[0-9a-f]{6}$/; // records::is_id と同じ形
@@ -939,10 +945,27 @@ function usePhotoGps({ added }) {
 
 // ---- 写真（ブラウザで縮小する） ----
 
-async function shrink(bitmap, edge, quality) {
+// 長い辺を edge 以下に縮める（切らない）
+function shrink(bitmap, edge, quality) {
   const scale = Math.min(1, edge / Math.max(bitmap.width, bitmap.height));
-  const w = Math.max(1, Math.round(bitmap.width * scale));
-  const h = Math.max(1, Math.round(bitmap.height * scale));
+  return draw(bitmap, { x: 0, y: 0, w: bitmap.width, h: bitmap.height }, scale, quality);
+}
+
+// サムネイル：形を SMALL_RATIO の範囲に収めるよう真ん中で切り、高さ SMALL_H に縮める
+// （元が小さければ、切るだけで大きくはしない）
+function thumbnail(bitmap, quality) {
+  const [lo, hi] = SMALL_RATIO;
+  const ratio = Math.min(hi, Math.max(lo, bitmap.width / bitmap.height));
+  const sw = Math.min(bitmap.width, bitmap.height * ratio);
+  const sh = sw / ratio;
+  const src = { x: (bitmap.width - sw) / 2, y: (bitmap.height - sh) / 2, w: sw, h: sh };
+  return draw(bitmap, src, Math.min(1, SMALL_H / sh), quality);
+}
+
+// 元の src の範囲を scale 倍にして JPEG にする
+async function draw(bitmap, src, scale, quality) {
+  const w = Math.max(1, Math.round(src.w * scale));
+  const h = Math.max(1, Math.round(src.h * scale));
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -950,7 +973,7 @@ async function shrink(bitmap, edge, quality) {
   ctx.fillStyle = '#fff'; // 透明な部分を白に
   ctx.fillRect(0, 0, w, h);
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bitmap, 0, 0, w, h);
+  ctx.drawImage(bitmap, src.x, src.y, src.w, src.h, 0, 0, w, h);
   const blob = await new Promise((ok, ng) => {
     canvas.toBlob((b) => (b ? ok(b) : ng(new Error('JPEG にできません'))), 'image/jpeg', quality);
   });
@@ -967,7 +990,7 @@ async function preparePhoto(file) {
   }
   try {
     const large = await shrink(bitmap, LARGE, 0.82);
-    const small = await shrink(bitmap, SMALL, 0.75);
+    const small = await thumbnail(bitmap, 0.75);
     return { file, large, small, url: URL.createObjectURL(small.blob) };
   } finally {
     bitmap.close();
