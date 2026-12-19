@@ -14,13 +14,15 @@ const at = (rel) => new URL(rel, ROOT).href;
 const T = EN ? {
   all: 'All', clearTag: 'Clear the tag filter', list: 'List', listN: (n) => `List (${n})`,
   none: 'No recordings yet', count: (n) => `${n} recording${n === 1 ? '' : 's'}`,
-  emptyHere: 'No recordings in this area', photo: 'Show this photo', toList: '← List', toMap: '← Map',
+  emptyHere: 'No recordings in this area', photo: 'Show this photo', toList: '← List', toMap: 'Back to the map',
   edit: 'Edit', failed: (m) => `Could not load (${m})`, sep: ', ', versions: 'Which sound to play',
+  play: 'Play', pause: 'Pause', stop: 'Stop playing', openRec: 'Show the details', player: 'Now playing',
 } : {
   all: 'すべて', clearTag: 'タグの絞り込みを外す', list: '一覧', listN: (n) => `一覧（${n} 件）`,
   none: 'まだ録音がありません', count: (n) => `${n} 件の録音`,
-  emptyHere: 'この範囲に録音はありません', photo: '写真を切り替える', toList: '← 一覧へ', toMap: '← 地図へ',
+  emptyHere: 'この範囲に録音はありません', photo: '写真を切り替える', toList: '← 一覧へ', toMap: '地図へ戻る',
   edit: '編集', failed: (m) => `読み込めませんでした（${m}）`, sep: '、', versions: 'どちらの音を聴くか',
+  play: '再生', pause: '一時停止', stop: '再生をやめる', openRec: '詳細を開く', player: '再生中の録音',
 };
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
   'October', 'November', 'December'];
@@ -64,6 +66,11 @@ let map = null;
 let peek = null; // 点に乗せたときの小さな表示（マウスのある端末だけ）
 let spinning = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let lastListKey = '';
+// 音。録音ごとに 1 つの <audio> と、Edited / Original のどちらを鳴らしているかを持つ（track）。
+// playing は最後に鳴らし始めた録音（同時に鳴るのは 1 つだけ）、shown は詳細に出している録音。
+// 鳴っている途中で詳細を閉じても止めず、<audio> を下の小さなプレーヤー（#dock）へ移して鳴らし続ける
+let playing = null;
+let shown = null;
 
 // 音の分類。録音には主な音（先頭）と、ほかに聞こえる音が付いている。点の色は主な音で決まる
 const sourceOf = (key) => defs.sources[key] || { label: key, color: '#888', fields: [] };
@@ -342,23 +349,23 @@ function gallery(photos) {
 // （手を入れた MP3 は、原本の頭を rawOffset 秒切ってある）。
 // 位置は src の #t= で渡す（読み込みを待ってから位置を入れて鳴らすと、iPhone では押した扱いにならず鳴らない）。
 // 読み込みの間は位置が 0 に戻っているので、その間にまた押されたら、最後に頼んだ位置から替える
-function versions(r, audio) {
+// どちらを鳴らしているかと最後に頼んだ位置は track に持つ（詳細を閉じて開き直しても、鳴らしている方のまま）
+function versions(track) {
+  const { r, audio } = track;
   if (!r.raw) return null;
-  let raw = false;
-  let asked = 0; // 最後に頼んだ位置（その src の読み込みが済むまで使う）
   const buttons = [false, true].map((isRaw) => el('button', {
-    type: 'button', 'aria-pressed': String(!isRaw), onclick: () => choose(isRaw),
+    type: 'button', 'aria-pressed': String(isRaw === track.raw), onclick: () => choose(isRaw),
   }, isRaw ? 'Original' : 'Edited'));
   function choose(toRaw) {
-    if (toRaw === raw) return;
-    const t = audio.readyState >= HTMLMediaElement.HAVE_METADATA ? audio.currentTime : asked;
-    const playing = !audio.paused;
-    raw = toRaw;
-    buttons.forEach((b, i) => b.setAttribute('aria-pressed', String((i === 1) === raw)));
+    if (toRaw === track.raw) return;
+    const t = audio.readyState >= HTMLMediaElement.HAVE_METADATA ? audio.currentTime : track.asked;
+    const wasPlaying = !audio.paused;
+    track.raw = toRaw;
+    buttons.forEach((b, i) => b.setAttribute('aria-pressed', String((i === 1) === track.raw)));
     const off = r.rawOffset || 0;
-    asked = t > 0 ? (raw ? t + off : Math.max(0, t - off)) : 0;
-    audio.src = (raw ? r.raw : r.audio) + (asked > 0 ? `#t=${asked.toFixed(2)}` : '');
-    if (playing) audio.play().catch(() => {});
+    track.asked = t > 0 ? (track.raw ? t + off : Math.max(0, t - off)) : 0;
+    audio.src = (track.raw ? r.raw : r.audio) + (track.asked > 0 ? `#t=${track.asked.toFixed(2)}` : '');
+    if (wasPlaying) audio.play().catch(() => {});
   }
   return el('div', { class: 'versions', role: 'group', 'aria-label': T.versions }, buttons);
 }
@@ -369,22 +376,24 @@ function renderDetail(r) {
   for (const f of [...defs.shared, ...r.sources.flatMap((k) => sourceOf(k).fields)]) {
     const v = r.details[f.key];
     if (v == null) continue;
-    const shown = f.type === 'text'
+    const value = f.type === 'text'
       ? (f.translate ? words(r, f.key, v) : v)
       : [].concat(v).map((x) => optionName(f, x)).join(T.sep);
-    rows.push(el('dt', {}, nameOf(f)), el('dd', {}, shown));
+    rows.push(el('dt', {}, nameOf(f)), el('dd', {}, value));
   }
-  // 長さが出るように、先頭（メタデータ）だけ読んでおく
-  const audio = el('audio', {
-    controls: true, preload: 'metadata', src: r.audio, controlslist: 'nodownload noplaybackrate',
-    oncontextmenu: (e) => e.preventDefault(),
-  });
+  releaseShown();
+  // 鳴らしている録音を開いたときは、その <audio> をプレーヤーから詳細へ戻して、鳴らしたまま見せる
+  shown = playing?.r === r ? playing : newTrack(r);
+  const { audio } = shown;
   const place = words(r, 'place', r.place);
   const note = words(r, 'note', r.note);
   fill($('#detail'),
     el('div', { class: 'detail-top' },
-      el('button', { class: 'back', onclick: close }, listOpen ? T.toList : T.toMap),
-      ADMIN ? el('a', { class: 'admin-edit', href: `/admin/?edit=${encodeURIComponent(r.id)}` }, T.edit) : null),
+      // 一覧から来たときは一覧へ戻る。× は一覧も閉じて地図だけにする（地図の点から来たときは × だけ）
+      listOpen ? el('button', { class: 'back', onclick: close }, T.toList) : null,
+      el('span', { class: 'detail-actions' },
+        ADMIN ? el('a', { class: 'admin-edit', href: `/admin/?edit=${encodeURIComponent(r.id)}` }, T.edit) : null,
+        el('button', { class: 'close', 'aria-label': T.toMap, title: T.toMap, onclick: toMap }, '×'))),
     r.photos.length ? gallery(r.photos) : null,
     el('h2', {}, words(r, 'title', r.title)),
     // 主な音、続いてほかに聞こえる音。点と名前は折り返しで離さない
@@ -392,7 +401,7 @@ function renderDetail(r) {
       el('span', { class: 'dot', style: `--c:${sourceOf(k).color}` }), nameOf(sourceOf(k)))])),
     el('p', { class: 'meta' }, fmtDate(r.date),
       place ? [' · ', place] : '', r.duration ? ` · ${fmtDuration(r.duration)}` : ''),
-    versions(r, audio),
+    versions(shown),
     audio,
     rows.length ? el('dl', { class: 'fields' }, rows) : null,
     note ? el('p', { class: 'note' }, note) : null,
@@ -401,7 +410,99 @@ function renderDetail(r) {
   );
   $('#detail').hidden = false;
   updatePanel();
+  renderDock();
   $('#panel').scrollTop = 0;
+}
+
+// ---- 音とプレーヤー ----
+
+function newTrack(r) {
+  // 長さが出るように、先頭（メタデータ）だけ読んでおく
+  const audio = el('audio', {
+    controls: true, preload: 'metadata', src: r.audio, controlslist: 'nodownload noplaybackrate',
+    oncontextmenu: (e) => e.preventDefault(),
+  });
+  const track = { r, audio, raw: false, asked: 0 }; // asked：最後に頼んだ位置（その src の読み込みが済むまで使う）
+  audio.addEventListener('play', () => {
+    // 別の録音を鳴らし始めたら、前に鳴らしていた録音（下のプレーヤーにある）は止めて外す
+    if (playing && playing !== track) stopTrack(playing);
+    playing = track;
+    renderDock();
+  });
+  audio.addEventListener('pause', renderDock);
+  audio.addEventListener('timeupdate', dockTime);
+  audio.addEventListener('loadedmetadata', dockTime);
+  // プレーヤーで鳴らしていた録音が終わったら、プレーヤーを片付ける（詳細にあるときは、そのまま残す）
+  audio.addEventListener('ended', () => { if (track !== shown) stopTrack(track); });
+  return track;
+}
+
+function stopTrack(track) {
+  track.audio.pause();
+  track.audio.remove();
+  if (playing === track) playing = null;
+  renderDock();
+}
+
+// 詳細から録音を外すとき（閉じる・別の録音を開く）。鳴っていれば止めずにプレーヤーへ移す。
+// 鳴っていなければ、その録音の <audio> は捨てる（一時停止していた位置は残さない）
+function releaseShown() {
+  const track = shown;
+  if (!track) return;
+  shown = null;
+  if (track === playing && !track.audio.paused) {
+    dock().append(track.audio); // 同じ処理の中で移すので、ブラウザは止めない
+    renderDock();
+  } else if (track === playing) {
+    stopTrack(track);
+  } else {
+    track.audio.pause();
+  }
+}
+
+// 下の小さなプレーヤー。前の HTML がキャッシュに残っていても出せるよう、ここで作って body に足す。
+// <audio> はこの中に隠して置き、再生・一時停止とタイトル（押すと詳細を開く）と × だけを見せる
+function dock() {
+  let d = $('#dock');
+  if (d) return d;
+  d = el('div', { id: 'dock', class: 'dock', role: 'region', 'aria-label': T.player, hidden: true },
+    el('button', { class: 'dock-play', type: 'button', onclick: () => {
+      const a = playing?.audio;
+      if (!a) return;
+      if (a.paused) a.play().catch(() => {}); else a.pause();
+    } }),
+    el('button', { class: 'dock-title', type: 'button', title: T.openRec, onclick: () => {
+      if (playing) open(playing.r.id, { fly: true });
+    } }),
+    el('span', { class: 'dock-time' }),
+    el('button', { class: 'close dock-stop', type: 'button', 'aria-label': T.stop, title: T.stop, onclick: () => {
+      if (playing) stopTrack(playing);
+    } }, '×'));
+  document.body.append(d);
+  return d;
+}
+
+// プレーヤーは、鳴らした録音があり、それを詳細に出していないときだけ出す
+function renderDock() {
+  const d = dock();
+  const on = Boolean(playing) && playing !== shown;
+  d.hidden = !on;
+  document.body.classList.toggle('dock-open', on);
+  if (!on) return;
+  const paused = playing.audio.paused;
+  const b = $('.dock-play', d);
+  b.textContent = paused ? '▶' : '❚❚';
+  b.setAttribute('aria-label', paused ? T.play : T.pause);
+  fill($('.dock-title', d), words(playing.r, 'title', playing.r.title));
+  dockTime();
+}
+
+function dockTime() {
+  const d = $('#dock');
+  if (!d || d.hidden || !playing) return;
+  const a = playing.audio;
+  const total = Number.isFinite(a.duration) ? a.duration : playing.r.duration;
+  $('.dock-time', d).textContent = fmtDuration(a.currentTime) + (total ? ` / ${fmtDuration(total)}` : '');
 }
 
 // 言葉を替えるリンク（日本語 ⇄ English）。開いている録音を # で渡し、替えた先でも開く
@@ -429,7 +530,7 @@ function open(id, { fly }) {
 function close() {
   const d = $('#detail');
   if (d.hidden) return;
-  d.querySelector('audio')?.pause();
+  releaseShown();
   d.hidden = true;
   d.replaceChildren();
   updatePanel();
@@ -439,6 +540,13 @@ function close() {
   history.replaceState(null, '', location.pathname + location.search);
   lastListKey = '';
   renderList();
+  renderDock();
+}
+
+// 詳細の ×：詳細も一覧も閉じて、地図だけに戻る
+function toMap() {
+  close();
+  if (listOpen) setListOpen(false);
 }
 
 document.addEventListener('keydown', (e) => {
