@@ -55,7 +55,8 @@ INCONCLUSIVE when it decides the verdict.
   - **Paths**: every ID is checked (`is_id`, `is_upload_id`) before it builds a path; file names
     from the client only contribute a checked extension
   - **Lightness**: no work per public view beyond returning a file, no image decoding
-    on the server, no new resident thread pool or process, blocking work off the async runtime
+    outside `src/photos.rs` (one photo at a time, no metadata in the WebP derivatives), no new
+    resident thread pool or process, blocking work off the async runtime
     (`spawn_blocking` or the worker), ffmpeg under `nice`
   - **Mastering**: presets only in `src/profiles.rs` and matching the README table; each ffmpeg
     filter option exists and means what the code assumes; the gain cap and the silence case hold
