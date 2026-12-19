@@ -57,8 +57,11 @@ CREATE TABLE IF NOT EXISTS photos (
     position     INTEGER NOT NULL,
     file         TEXT NOT NULL,
     name         TEXT NOT NULL DEFAULT '',
+    -- 公開の大きい写真の大きさ（向きを直した後）
     width        INTEGER NOT NULL,
     height       INTEGER NOT NULL,
+    -- 縮小版を作った版（photos::VERSION。0 は前にブラウザで縮小した JPEG）。公開のファイル名に入る
+    made         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (recording_id, position)
 );
 ";
@@ -122,10 +125,15 @@ pub struct MasterFile {
 #[derive(Debug, Clone, Serialize)]
 pub struct Photo {
     pub position: i64,
+    /// 原本のファイル名（原本のフォルダの中）
     pub file: String,
+    /// 元のファイル名
     pub name: String,
+    /// 公開の大きい写真の大きさ
     pub width: i64,
     pub height: i64,
+    /// 縮小版を作った版（photos::VERSION）。公開のファイル名に入る（publish::photo_rel）
+    pub made: i64,
 }
 
 pub type Result<T> = rusqlite::Result<T>;
@@ -149,6 +157,9 @@ const COLUMNS: &[&str] = &["sources", "analysis", "plan", "masters", "rev", "pub
 const ADDED: &[(&str, &str)] =
     &[("en", "TEXT NOT NULL DEFAULT '{}'"), ("hidden", "INTEGER NOT NULL DEFAULT 0")];
 
+/// 写真の表に、使い始めた後に足した列
+const ADDED_PHOTOS: &[(&str, &str)] = &[("made", "INTEGER NOT NULL DEFAULT 0")];
+
 pub fn init(path: &Path) -> std::result::Result<(), String> {
     let conn = open(path).map_err(|e| e.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
@@ -168,6 +179,16 @@ pub fn init(path: &Path) -> std::result::Result<(), String> {
     for (name, decl) in ADDED {
         if !has(name) {
             conn.execute_batch(&format!("ALTER TABLE recordings ADD COLUMN {name} {decl}"))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let photo_cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('photos')")
+        .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    for (name, decl) in ADDED_PHOTOS {
+        if !photo_cols.iter().any(|c| c == name) {
+            conn.execute_batch(&format!("ALTER TABLE photos ADD COLUMN {name} {decl}"))
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -234,20 +255,45 @@ pub fn list_published(conn: &Connection) -> Result<Vec<Recording>> {
     stmt.query_map([], recording)?.collect()
 }
 
+fn photo(r: &Row) -> Result<Photo> {
+    Ok(Photo {
+        position: r.get("position")?,
+        file: r.get("file")?,
+        name: r.get("name")?,
+        width: r.get("width")?,
+        height: r.get("height")?,
+        made: r.get("made")?,
+    })
+}
+
 pub fn photos(conn: &Connection, id: &str) -> Result<Vec<Photo>> {
+    let mut stmt = conn.prepare("SELECT * FROM photos WHERE recording_id = ?1 ORDER BY position")?;
+    stmt.query_map([id], photo)?.collect()
+}
+
+/// 縮小版の版が made より前の写真（録音の ID と写真）。録音ごとにまとめて、録音日の新しい順
+pub fn photos_made_before(conn: &Connection, made: i64) -> Result<Vec<(String, Photo)>> {
     let mut stmt = conn.prepare(
-        "SELECT position, file, name, width, height FROM photos WHERE recording_id = ?1 ORDER BY position",
+        "SELECT p.* FROM photos p JOIN recordings r ON r.id = p.recording_id WHERE p.made < ?1
+         ORDER BY r.recorded_on DESC, r.created_at DESC, p.recording_id, p.position",
     )?;
-    stmt.query_map([id], |r| {
-        Ok(Photo {
-            position: r.get(0)?,
-            file: r.get(1)?,
-            name: r.get(2)?,
-            width: r.get(3)?,
-            height: r.get(4)?,
-        })
-    })?
-    .collect()
+    stmt.query_map([made], |r| Ok((r.get("recording_id")?, photo(r)?)))?.collect()
+}
+
+/// 作り直した縮小版の版と大きさを書く。その写真がもう無ければ false
+pub fn set_photo_made(
+    conn: &Connection,
+    id: &str,
+    position: i64,
+    made: i64,
+    width: i64,
+    height: i64,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE photos SET made = ?3, width = ?4, height = ?5 WHERE recording_id = ?1 AND position = ?2",
+        params![id, position, made, width, height],
+    )?;
+    Ok(n == 1)
 }
 
 fn to_json<T: Serialize>(v: &T) -> String {
@@ -290,8 +336,9 @@ pub fn insert(conn: &mut Connection, rec: &Recording, pics: &[Photo]) -> Result<
 
 pub fn insert_photo(conn: &Connection, id: &str, p: &Photo) -> Result<()> {
     conn.execute(
-        "INSERT INTO photos (recording_id, position, file, name, width, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, p.position, p.file, p.name, p.width, p.height],
+        "INSERT INTO photos (recording_id, position, file, name, width, height, made)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, p.position, p.file, p.name, p.width, p.height, p.made],
     )?;
     Ok(())
 }
@@ -661,9 +708,15 @@ pub(crate) mod tests {
     #[test]
     fn a_column_added_later_is_added_to_an_existing_database() {
         let (dir, mut conn, rec) = setup();
-        // 英語と公開をやめる印の列を足す前の DB（ほかの列は今の形）
+        // 英語・公開をやめる印・縮小版の版の列を足す前の DB（ほかの列は今の形）。写真は前の形で 1 枚ある
         conn.execute_batch(
-            "ALTER TABLE recordings DROP COLUMN en; ALTER TABLE recordings DROP COLUMN hidden",
+            "ALTER TABLE recordings DROP COLUMN en; ALTER TABLE recordings DROP COLUMN hidden;
+             ALTER TABLE photos DROP COLUMN made",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photos (recording_id, position, file, name, width, height) VALUES (?1, 0, 'photo-0.jpg', '', 1600, 1200)",
+            [&rec.id],
         )
         .unwrap();
         drop(conn);
@@ -672,5 +725,15 @@ pub(crate) mod tests {
         conn = open(&path).unwrap();
         let now = get(&conn, &rec.id).unwrap().unwrap();
         assert_eq!((now.title, now.en, now.hidden), (rec.title, Map::new(), false));
+        // 前の写真は版 0（ブラウザで縮小した JPEG）で、作り直す対象になる
+        let pics = photos(&conn, &rec.id).unwrap();
+        assert_eq!((pics.len(), pics[0].made), (1, 0));
+        let old = photos_made_before(&conn, 1).unwrap();
+        assert_eq!((old.len(), old[0].0.as_str(), old[0].1.position), (1, rec.id.as_str(), 0));
+        assert!(set_photo_made(&conn, &rec.id, 0, 1, 1200, 1600).unwrap());
+        assert!(photos_made_before(&conn, 1).unwrap().is_empty());
+        let pic = &photos(&conn, &rec.id).unwrap()[0];
+        assert_eq!((pic.made, pic.width, pic.height), (1, 1200, 1600));
+        assert!(!set_photo_made(&conn, &rec.id, 9, 1, 1, 1).unwrap());
     }
 }

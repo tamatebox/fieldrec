@@ -38,8 +38,35 @@ pub fn raw_rel(id: &str) -> String {
     format!("audio/{id}.raw.mp3")
 }
 
-pub fn photo_rel(id: &str, position: i64, small: bool) -> String {
-    format!("photos/{id}-{position}{}.jpg", if small { "-s" } else { "" })
+/// 写真の縮小版（small ならサムネイル）。made は縮小版を作った版（photos::VERSION）で、名前に入れる
+/// （作り直すとアドレスが変わり、Cloudflare に前の版が残らない）。0 は前にブラウザで縮小した JPEG
+pub fn photo_rel(id: &str, position: i64, small: bool, made: i64) -> String {
+    let s = if small { "-s" } else { "" };
+    if made == 0 {
+        format!("photos/{id}-{position}{s}.jpg")
+    } else {
+        format!("photos/{id}-{position}-v{made}{s}.webp")
+    }
+}
+
+/// 写真 1 枚の縮小版のファイル（どの版も）が、その名前か。photos/ の中の名前で見る
+fn is_photo_file(name: &str, id: &str, position: i64) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("{id}-{position}")) else { return false };
+    // <ID>-1 と <ID>-10 を取り違えない
+    rest.starts_with('.') || rest.starts_with("-s.") || rest.starts_with("-v")
+}
+
+/// dir（公開ディレクトリか unlisted_dir）にある、写真の縮小版のファイル（どの版も。dir からの相対パス）
+fn photo_files(dir: &Path, id: &str, positions: &[i64]) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir.join("photos")) else { return vec![] };
+    let mut rels: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| positions.iter().any(|&p| is_photo_file(name, id, p)))
+        .map(|name| format!("photos/{name}"))
+        .collect();
+    rels.sort();
+    rels
 }
 
 /// 公開をやめた録音の MP3 と写真の置き場所。公開ディレクトリから出さないように、原本の側に置く
@@ -53,13 +80,10 @@ pub fn files_dir(settings: &Settings, hidden: bool) -> PathBuf {
     if hidden { unlisted_dir(settings) } else { settings.public_dir.clone() }
 }
 
-/// 録音の公開のファイル（置き場所からの相対パス）
-fn file_rels(id: &str, positions: &[i64]) -> Vec<String> {
+/// dir にある録音の公開のファイル（dir からの相対パス。写真はどの版も）
+fn file_rels(dir: &Path, id: &str, positions: &[i64]) -> Vec<String> {
     let mut rels = vec![audio_rel(id), raw_rel(id)];
-    for &p in positions {
-        rels.push(photo_rel(id, p, false));
-        rels.push(photo_rel(id, p, true));
-    }
+    rels.extend(photo_files(dir, id, positions));
     rels
 }
 
@@ -98,7 +122,7 @@ pub fn move_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
 pub fn move_files(settings: &Settings, id: &str, positions: &[i64], hide: bool) -> std::io::Result<()> {
     let (from, to) = (files_dir(settings, !hide), files_dir(settings, hide));
     let mut moved = Vec::new();
-    for rel in file_rels(id, positions) {
+    for rel in file_rels(&from, id, positions) {
         let src = from.join(&rel);
         if !src.is_file() {
             continue;
@@ -158,8 +182,8 @@ pub fn feature(rec: &Recording, pics: &[Photo], raw: bool) -> Value {
             "raw": raw.then(|| raw_rel(&rec.id)),
             "raw_offset": raw_offset,
             "photos": pics.iter().map(|p| json!({
-                "src": photo_rel(&rec.id, p.position, false),
-                "thumb": photo_rel(&rec.id, p.position, true),
+                "src": photo_rel(&rec.id, p.position, false, p.made),
+                "thumb": photo_rel(&rec.id, p.position, true, p.made),
                 "w": p.width,
                 "h": p.height,
             })).collect::<Vec<_>>(),
@@ -186,20 +210,45 @@ pub fn write_index(settings: &Settings) -> Result<usize, String> {
     Ok(recs.len())
 }
 
-/// 録音の公開のファイルを消す（公開ディレクトリと unlisted_dir の両方から）
+/// 録音の公開のファイルを消す（公開ディレクトリと unlisted_dir の両方から。写真はどの版も）
 pub fn remove_public_files(settings: &Settings, id: &str, positions: &[i64]) {
-    for rel in file_rels(id, positions) {
-        for dir in [files_dir(settings, false), files_dir(settings, true)] {
+    for dir in [files_dir(settings, false), files_dir(settings, true)] {
+        for rel in file_rels(&dir, id, positions) {
             let _ = std::fs::remove_file(dir.join(&rel));
         }
     }
 }
 
-/// 写真 1 枚の公開のファイル（大・小）を消す（公開ディレクトリと unlisted_dir の両方から）。
+/// 写真 1 枚の公開のファイル（大・小、どの版も）を消す（公開ディレクトリと unlisted_dir の両方から）。
 /// 公開したくない写真が残ったままにならないよう、消せなければ失敗を返す（もう無いものは飛ばす）
 pub fn remove_public_photo(settings: &Settings, id: &str, position: i64) -> std::io::Result<()> {
-    for rel in [photo_rel(id, position, false), photo_rel(id, position, true)] {
-        for dir in [files_dir(settings, false), files_dir(settings, true)] {
+    remove_photo_files(settings, id, position, None)
+}
+
+/// 写真 1 枚の縮小版のうち、版が made でないもの（作り直す前の版）を消す（公開ディレクトリと unlisted_dir の両方から）
+pub fn remove_old_photo_files(
+    settings: &Settings,
+    id: &str,
+    position: i64,
+    made: i64,
+) -> std::io::Result<()> {
+    remove_photo_files(settings, id, position, Some(made))
+}
+
+fn remove_photo_files(
+    settings: &Settings,
+    id: &str,
+    position: i64,
+    keep: Option<i64>,
+) -> std::io::Result<()> {
+    let kept: Vec<String> = keep
+        .map(|m| vec![photo_rel(id, position, false, m), photo_rel(id, position, true, m)])
+        .unwrap_or_default();
+    for dir in [files_dir(settings, false), files_dir(settings, true)] {
+        for rel in photo_files(&dir, id, &[position]) {
+            if kept.contains(&rel) {
+                continue;
+            }
             match std::fs::remove_file(dir.join(&rel)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -250,9 +299,20 @@ mod tests {
         let data = dir.path().to_string_lossy().into_owned();
         let settings = Settings::from_lookup(|k| (k == "FIELDREC_DATA_DIR").then(|| data.clone()));
         let id = "20261215-000001";
-        // raw はまだ無い。写真は 1 枚（大・小）
-        let rels = [audio_rel(id), photo_rel(id, 0, false), photo_rel(id, 0, true)];
+        // raw はまだ無い。写真は 1 枚（大・小）で、作り直す前の版のファイルも残っている
+        let rels = [
+            audio_rel(id),
+            photo_rel(id, 0, false, 1),
+            photo_rel(id, 0, true, 1),
+            photo_rel(id, 0, false, 0),
+            photo_rel(id, 0, true, 0),
+        ];
         for rel in &rels {
+            write_atomic(&settings.public_dir.join(rel), rel.as_bytes()).unwrap();
+        }
+        // 番号の違う写真（10 番）と、ほかの録音の写真は動かさない
+        let others = [photo_rel(id, 10, false, 1), photo_rel("20261215-000002", 0, false, 1)];
+        for rel in &others {
             write_atomic(&settings.public_dir.join(rel), rel.as_bytes()).unwrap();
         }
         move_files(&settings, id, &[0], true).unwrap();
@@ -261,6 +321,9 @@ mod tests {
             assert_eq!(std::fs::read(unlisted_dir(&settings).join(rel)).unwrap(), rel.as_bytes());
         }
         assert!(!unlisted_dir(&settings).join(raw_rel(id)).exists());
+        for rel in &others {
+            assert!(settings.public_dir.join(rel).exists(), "{rel}");
+        }
         move_files(&settings, id, &[0], false).unwrap();
         for rel in &rels {
             assert_eq!(std::fs::read(settings.public_dir.join(rel)).unwrap(), rel.as_bytes());
@@ -281,6 +344,40 @@ mod tests {
         for rel in rels.iter().chain([&raw_rel(id)]) {
             assert!(!settings.public_dir.join(rel).exists() && !unlisted_dir(&settings).join(rel).exists());
         }
+        for rel in &others {
+            assert!(settings.public_dir.join(rel).exists(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn photo_files_are_named_by_version_and_old_versions_can_be_removed() {
+        let id = "20261215-000001";
+        assert_eq!(photo_rel(id, 2, false, 0), format!("photos/{id}-2.jpg"));
+        assert_eq!(photo_rel(id, 2, true, 0), format!("photos/{id}-2-s.jpg"));
+        assert_eq!(photo_rel(id, 2, false, 1), format!("photos/{id}-2-v1.webp"));
+        assert_eq!(photo_rel(id, 2, true, 1), format!("photos/{id}-2-v1-s.webp"));
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let settings = Settings::from_lookup(|k| (k == "FIELDREC_DATA_DIR").then(|| data.clone()));
+        // 前の版は公開ディレクトリに、今の版は unlisted_dir にもある
+        let old = [photo_rel(id, 2, false, 0), photo_rel(id, 2, true, 0)];
+        let new = [photo_rel(id, 2, false, 1), photo_rel(id, 2, true, 1)];
+        for rel in old.iter().chain(&new) {
+            write_atomic(&settings.public_dir.join(rel), b"x").unwrap();
+        }
+        write_atomic(&unlisted_dir(&settings).join(&old[0]), b"x").unwrap();
+        let other = photo_rel(id, 20, false, 0);
+        write_atomic(&settings.public_dir.join(&other), b"x").unwrap();
+        remove_old_photo_files(&settings, id, 2, 1).unwrap();
+        for rel in &old {
+            assert!(!settings.public_dir.join(rel).exists() && !unlisted_dir(&settings).join(rel).exists());
+        }
+        for rel in new.iter().chain([&other]) {
+            assert!(settings.public_dir.join(rel).exists(), "{rel}");
+        }
+        remove_public_photo(&settings, id, 2).unwrap();
+        assert!(new.iter().all(|rel| !settings.public_dir.join(rel).exists()));
+        assert!(settings.public_dir.join(&other).exists());
     }
 
     #[test]

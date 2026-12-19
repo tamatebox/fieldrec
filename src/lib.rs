@@ -10,6 +10,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod mastering;
+pub mod photos;
 pub mod plan;
 pub mod profiles;
 pub mod publish;

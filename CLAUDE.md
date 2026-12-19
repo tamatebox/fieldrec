@@ -23,8 +23,9 @@ A deployment's own details (owner, hosts, paths, tickets) live in a gitignored `
   `Cache-Control: private, no-store`
 - Never add per-viewer work beyond returning files: the public side is static files written by
   `publish.rs` (no API, no server rendering), so Cloudflare's cache answers most requests
-- Never decode or resize images on the server: the admin page shrinks photos in the browser; the
-  server checks the JPEG signature and stores them
+- Never decode a photo anywhere but `src/photos.rs`: the admin page sends originals; the server makes
+  the WebP derivatives with ffmpeg, one photo at a time (its lock), and never writes metadata into
+  them. When how they are made changes, raise `photos::VERSION` (startup remakes the older ones)
 - Never change servers, Cloudflare (Tunnel, Access, cache) or GitHub settings from here. Write the
   change and hand it over
 

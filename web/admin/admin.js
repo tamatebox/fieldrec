@@ -1,21 +1,13 @@
 'use strict';
 // fieldrec の管理画面。録音と写真を分割してアップロードし、音の分類・タグ・場所を付ける。
 // 音声と写真はどちらが先でもよい（片方だけで登録し、もう片方は「編集」で足す）。
-// 写真はここ（ブラウザ）で縮小して JPEG にする。サーバーは画像を処理しない。
+// 写真は原本のまま送り、縮小版（WebP）はサーバーが原本から作る（src/photos.rs）。
 // 写真の位置（EXIF の GPS）と撮った日もここで読み、録音の位置と録音日に使う。
 // 画面は「新しく足す」（#/new）「未公開」（#/pending）「公開中」（#/published）「編集」（#/edit/<ID>）。
 // 編集は「情報」と「音」に分ける（同じフォームの中で、出す半分を替える。替えても入れかけの値は残る）。
 // 公開ページの「編集」は /admin/?edit=<ID> で来る（Access のログインを通っても消えないように、# ではなくクエリ）。
 
 const CHUNK = 32 * 1024 * 1024; // Cloudflare の上限（100MB）より小さく
-const LARGE = 1600;
-// サムネイルを出す枠は、どれも横長で真ん中を切り抜いて埋める（object-fit: cover）。形は 4:3（公開ページの一覧
-// 96×72・詳細の 64×48・管理画面）から 200:130（地図の点）まで。サムネイルはこの形の範囲からはみ出す分だけ
-// 真ん中で切り（縦長や正方形は 4:3 に、それより横長は 200:130 に）、高さ 300 にする（幅 400〜462）。
-// どの枠でも見える所は切らないときと同じで、地図の点の枠を 2 倍の画面で（400×260）、一覧の枠を 3 倍の画面で
-// （288×216）埋められる
-const SMALL_H = 300;
-const SMALL_RATIO = [4 / 3, 200 / 130];
 const PHOTOS_MAX = 10;
 const STYLE = 'https://tiles.openfreemap.org/styles/positron';
 const ID = /^\d{8}-[0-9a-f]{6}$/; // records::is_id と同じ形
@@ -77,14 +69,14 @@ let sources = []; // 音の分類のキー。先頭が主な音
 let details = {};
 let enDetails = {}; // 言葉の項目（生き物の名前など）の英語。キー → 文
 let point = null; // { lat, lon }
-let photos = []; // まだ送っていない写真 { file, large: { blob, w, h }, small: { blob }, url, gps }
+let photos = []; // まだ送っていない写真 { file, url, gps }。縮小版はサーバーが原本から作る（src/photos.rs）
 let editing = null; // 直している録音の ID
 let editingRec = null; // 直している録音（サーバーが返した形。マスタリングの欄が読む）
 let map = null;
 let marker = null;
 let busy = false;
 let refreshTimer = null;
-let preparing = 0; // 読んで縮小している写真の数。10 枚の枠に数え、終わるまで送らない
+let preparing = 0; // 位置と日付（EXIF）を読んでいる写真の数。10 枚の枠に数え、終わるまで送らない
 let formGen = 0; // フォームを空にするたびに増やす（読み終えた写真が、空にした後のフォームに入らないように）
 let dateFrom = null; // 録音日を入れた元（'audio'・'photo'・'hand'）。新しく足すときだけ、ファイルから入れる
 let items = []; // 録音の一覧（サーバーが返した形）
@@ -943,58 +935,14 @@ function usePhotoGps({ added }) {
   }
 }
 
-// ---- 写真（ブラウザで縮小する） ----
+// ---- 写真（縮小版はサーバーが原本から作る。ここでは原本をそのまま送る） ----
 
-// 長い辺を edge 以下に縮める（切らない）
-function shrink(bitmap, edge, quality) {
-  const scale = Math.min(1, edge / Math.max(bitmap.width, bitmap.height));
-  return draw(bitmap, { x: 0, y: 0, w: bitmap.width, h: bitmap.height }, scale, quality);
-}
-
-// サムネイル：形を SMALL_RATIO の範囲に収めるよう真ん中で切り、高さ SMALL_H に縮める
-// （元が小さければ、切るだけで大きくはしない）
-function thumbnail(bitmap, quality) {
-  const [lo, hi] = SMALL_RATIO;
-  const ratio = Math.min(hi, Math.max(lo, bitmap.width / bitmap.height));
-  const sw = Math.min(bitmap.width, bitmap.height * ratio);
-  const sh = sw / ratio;
-  const src = { x: (bitmap.width - sw) / 2, y: (bitmap.height - sh) / 2, w: sw, h: sh };
-  return draw(bitmap, src, Math.min(1, SMALL_H / sh), quality);
-}
-
-// 元の src の範囲を scale 倍にして JPEG にする
-async function draw(bitmap, src, scale, quality) {
-  const w = Math.max(1, Math.round(src.w * scale));
-  const h = Math.max(1, Math.round(src.h * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#fff'; // 透明な部分を白に
-  ctx.fillRect(0, 0, w, h);
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bitmap, src.x, src.y, src.w, src.h, 0, 0, w, h);
-  const blob = await new Promise((ok, ng) => {
-    canvas.toBlob((b) => (b ? ok(b) : ng(new Error('JPEG にできません'))), 'image/jpeg', quality);
+// 欄に出す見本は原本そのもの。読めない形式（Safari 以外の HEIC など）はファイル名を出す
+function photoPreview(p) {
+  return el('img', {
+    src: p.url, alt: p.file.name,
+    onerror: (e) => e.target.replaceWith(el('span', { class: 'noimg' }, p.file.name)),
   });
-  return { blob, w, h };
-}
-
-async function preparePhoto(file) {
-  let bitmap;
-  try {
-    // 向き（EXIF）は読むときに直る。縮小版には EXIF（位置や機種）が入らない
-    bitmap = await createImageBitmap(file);
-  } catch {
-    throw new Error(`${file.name} はこのブラウザで読めません（HEIC なら Safari で開いてください）`);
-  }
-  try {
-    const large = await shrink(bitmap, LARGE, 0.82);
-    const small = await thumbnail(bitmap, 0.75);
-    return { file, large, small, url: URL.createObjectURL(small.blob) };
-  } finally {
-    bitmap.close();
-  }
 }
 
 // 「編集」のときに、もう登録してある写真（「×」で、確かめてからすぐ消す）
@@ -1009,7 +957,7 @@ function renderPreviews() {
     }, '×'),
   ));
   $('#previews').replaceChildren(...saved, ...photos.map((p, i) => el('figure', { class: 'new' },
-    el('img', { src: p.url, alt: '' }),
+    photoPreview(p),
     el('button', {
       type: 'button', title: '外す', 'aria-label': 'この写真を外す',
       disabled: busy, // 送っている間は外せない（送る写真と ID の並びがずれる）
@@ -1052,7 +1000,7 @@ inputs.photos.addEventListener('change', async () => {
   const files = [...inputs.photos.files];
   inputs.photos.value = '';
   const gen = formGen;
-  // 読み始める前に枠を取る。続けて選ぶと前の分の縮小がまだ進んでいるので、それも数える
+  // 読み始める前に枠を取る。続けて選ぶと前の分の読み込みがまだ進んでいるので、それも数える
   const room = Math.max(0, PHOTOS_MAX - savedPhotos().length - photos.length - preparing);
   const take = files.slice(0, room);
   if (take.length < files.length) showFieldError($('#files .files'), `写真は合わせて ${PHOTOS_MAX} 枚までです`, { scroll: false });
@@ -1061,10 +1009,9 @@ inputs.photos.addEventListener('change', async () => {
   for (const f of take) {
     try {
       const { gps, date } = await readExif(f);
-      const ready = await preparePhoto(f);
       // 読んでいる間にフォームを空にした（やめた・消した）なら、捨てる
-      if (gen !== formGen) { URL.revokeObjectURL(ready.url); continue; }
-      photos.push({ ...ready, gps });
+      if (gen !== formGen) continue;
+      photos.push({ file: f, url: URL.createObjectURL(f), gps });
       prefillDate(date, 'photo');
       added = true;
       renderPreviews();
@@ -1133,16 +1080,10 @@ async function uploadAll(blobs) {
   return ids;
 }
 
-// 送る写真 1 枚につき 3 つ（原本・大・小）。ids は uploadAll の先頭から同じ並び。
+// 送る写真 1 枚につき原本 1 つ。ids は uploadAll の先頭から同じ並び。
 // 送り始めたときの写真の並び（list）で作る。送っている間に欄が変わっても、ずれない
-const photoBlobs = (list) => list.flatMap((p) => [p.file, p.large.blob, p.small.blob]);
-const photoRefs = (list, ids) => list.map((p, i) => ({
-  original: { upload: ids[i * 3], name: p.file.name },
-  large: { upload: ids[i * 3 + 1] },
-  small: { upload: ids[i * 3 + 2] },
-  w: p.large.w,
-  h: p.large.h,
-}));
+const photoBlobs = (list) => list.map((p) => p.file);
+const photoRefs = (list, ids) => list.map((p, i) => ({ original: { upload: ids[i], name: p.file.name } }));
 
 function clearPhotos() {
   for (const p of photos) URL.revokeObjectURL(p.url);

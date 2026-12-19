@@ -206,6 +206,11 @@ details.more[open] > summary::before { transform: rotate(90deg); }
 .previews:empty { display: none; }
 .previews figure { position: relative; margin: 0; }
 .previews img { display: block; width: 112px; height: 84px; border-radius: 8px; object-fit: cover; }
+/* ブラウザで出せない写真（Safari 以外の HEIC など）は名前だけ。縮小版はサーバーが作る */
+.previews .noimg {
+  display: flex; align-items: center; justify-content: center; width: 112px; height: 84px; padding: 6px;
+  border-radius: 8px; background: var(--line); font-size: 11px; word-break: break-all; text-align: center;
+}
 .previews button {
   position: absolute; top: 4px; right: 4px; width: 28px; height: 28px; min-height: 0; padding: 0; border: 0;
   border-radius: 50%; background: rgba(31, 35, 40, .72); color: #fff; font-size: 15px; line-height: 1;
