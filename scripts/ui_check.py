@@ -492,6 +492,12 @@ with sync_playwright() as p:
     pub.wait_for_function("document.querySelector('#list-toggle').textContent.includes('1 件')", timeout=30000)
     pub.wait_for_timeout(4000)
     check(pub.is_hidden("#panel"), "最初は一覧を出さず、地図だけ")
+    # CSS と JS は中身のハッシュ付きのアドレスで読む（変えたら、キャッシュに残った前のものと混ざらない）
+    assets = pub.evaluate("""() => [document.querySelector('link[href*="style.css"]').href,
+        document.querySelector('script[src*="app.js"]').src]""")
+    check(re.search(r"/style\.css\?v=[0-9a-f]{10}$", assets[0]) is not None
+          and re.search(r"/app\.js\?v=[0-9a-f]{10}$", assets[1]) is not None,
+          f"公開ページは CSS と JS を中身のハッシュ付きで読む（{assets}）")
     check(pub.locator(".maplibregl-ctrl-attrib.maplibregl-compact").count() == 0, "広い画面では出典をたたまない")
     check(pub.evaluate("map.getProjection()?.type") == "globe", "地図は地球儀")
     check(
@@ -701,6 +707,9 @@ with sync_playwright() as p:
     pub.click("#lang")
     pub.wait_for_selector("#detail:not([hidden]) audio")
     en_detail = pub.inner_text("#detail")
+    en_assets = pub.evaluate("""() => [document.querySelector('link[href*="style.css"]').href,
+        document.querySelector('script[src*="app.js"]').src]""")
+    check(en_assets == assets, f"英語のページも同じアドレスで CSS と JS を読む（{en_assets}）")
     check(pub.url.endswith(f"/en/#{rid}") and pub.inner_text("#detail h2") == "Morning forest",
           "英語のページへ移っても、同じ録音が開いている")
     check(all(w in en_detail for w in ("Wildlife", "Elements", "Setting", "Forest", "Time of day", "Dawn",
