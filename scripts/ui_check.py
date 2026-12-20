@@ -637,6 +637,22 @@ with sync_playwright() as p:
     moved = pub.evaluate(f"{dock_audio}.currentTime")
     check(abs(moved - 12) < 0.3 and not pub.is_disabled("#dock .dock-seek"),
           f"シークバーを離すと、その位置へ動く（{moved:.2f} 秒）")
+    # 黒丸はつまみと同じ所に描く。つまみは透明（iPhone の Safari がつまみの枠に描く白地と影を見せない）：
+    # 黒丸を隠して、つまみのある所と、つまみを端へ動かした後の同じ所を撮ると、同じ絵になる
+    knob_at = pub.evaluate("""() => { const s = document.querySelector('#dock .dock-seek'), r = s.getBoundingClientRect();
+        const k = document.querySelector('#dock .dock-knob').getBoundingClientRect();
+        const f = Number(s.value) / Number(s.max);
+        return [k.left + k.width / 2 - (r.left + 14 + f * (r.width - 28)), k.top + k.height / 2 - (r.top + r.height / 2),
+                r.left + 14 + f * (r.width - 28), r.top + r.height / 2]; }""")
+    clip = {"x": knob_at[2] - 14, "y": knob_at[3] - 22, "width": 28, "height": 44}
+    pub.evaluate("document.querySelector('#dock .dock-knob').style.visibility = 'hidden'")
+    with_thumb = pub.screenshot(clip=clip)
+    pub.evaluate("document.querySelector('#dock .dock-seek').value = '0'")
+    without_thumb = pub.screenshot(clip=clip)
+    pub.evaluate("document.querySelector('#dock .dock-knob').style.visibility = ''")
+    pub.evaluate("dockTime()")
+    check(abs(knob_at[0]) < 1 and abs(knob_at[1]) < 1 and with_thumb == without_thumb,
+          f"シークバーの黒丸はつまみの位置に出て（ずれ {knob_at[:2]}）、つまみ自体は何も描かない")
     pub.screenshot(path=str(SHOTS / "public-dock-seek.png"))
     # 動かし始めた値に戻して離すと change が来ない。それでも動かしている途中のままにならず、
     # 鳴っている位置に付いていく（つまみの真ん中から右へ動かして戻す）
