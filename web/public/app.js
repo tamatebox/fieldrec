@@ -550,10 +550,11 @@ function dock() {
         if (playing) stopTrack(playing);
       } }, '×')),
     el('div', { class: 'dock-row' },
+      // つまみは透明にして、黒丸（.dock-knob）は別に重ねて描く（下の style.css）。
       // 矢印キーでも動く（1 秒ずつ。input と change が続けて来る）。ドラッグは離したときに change が来る。
       // 動かし始めた値に戻して離すと change が来ないので、離したとき・外れたときにも動かしている途中を下ろす
       // （change が来るときは先に来て下ろしてあるので、何もしない）
-      el('input', {
+      el('span', { class: 'dock-bar' }, el('input', {
         class: 'dock-seek', type: 'range', min: '0', max: '0', step: '1', value: '0', 'aria-label': T.seek,
         oninput: () => { scrubbing = true; dockTime(); },
         onchange: (e) => {
@@ -563,7 +564,7 @@ function dock() {
           dockTime();
         },
         onpointerup: endScrub, onpointercancel: endScrub, onblur: endScrub,
-      }),
+      }), el('span', { class: 'dock-knob' })),
       el('span', { class: 'dock-time' })));
   document.body.append(d);
   return d;
@@ -601,6 +602,9 @@ function dockTime() {
     seek.max = known ? String(a.duration) : '0';
     seek.value = String(known ? a.currentTime : 0);
   }
+  // 黒丸の位置（0〜1）。つまみと同じ所に置く
+  const max = Number(seek.max);
+  seek.parentNode.style.setProperty('--f', String(max > 0 ? Number(seek.value) / max : 0));
   const t = scrubbing ? Number(seek.value) : a.currentTime;
   $('.dock-time', d).textContent = fmtDuration(t) + (total ? ` / ${fmtDuration(total)}` : '');
   seek.setAttribute('aria-valuetext', fmtSpoken(t) + (total ? ` / ${fmtSpoken(total)}` : ''));

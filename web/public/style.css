@@ -138,25 +138,35 @@ body:has(.maplibregl-compact-show) :is(.corner, body > .lang) { visibility: hidd
 .dock .close { padding: 0 8px 2px 4px; }
 /* シークバー。見た目は細い線だが、指で押せる高さは 44px 取る。
    iPhone の Safari は、つまみの枠の中を押したときだけドラッグを始める（線を押しても動かない）ので、
-   WebKit のつまみは透明な 28×44px の枠にして、真ん中に 14px の丸を描く */
+   つまみは 28×44px の枠にする。その枠に Safari は白地と影を描く（appearance: none でも消えない）ので、
+   つまみは透明にして押す所としてだけ使い、黒丸（.dock-knob）は別に重ねて描く。
+   黒丸の中心はつまみの中心と同じ：左から 14px + 値の割合 ×（幅 − 28px） */
+.dock-bar { position: relative; flex: 1; min-width: 0; display: flex; margin: 0 4px; }
 .dock-seek {
-  flex: 1; min-width: 0; height: 44px; margin: 0 4px; background: none; cursor: pointer;
+  flex: 1; min-width: 0; height: 44px; margin: 0; background: none; cursor: pointer;
   -webkit-appearance: none; appearance: none;
 }
 .dock-seek:disabled { cursor: default; opacity: .4; }
 .dock-seek::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--line); }
-.dock-seek::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line); }
-.dock-seek::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--fg); }
+/* Firefox は聴いた所まで線を塗る。Firefox 自身の塗り（::-moz-range-progress）は幅 × 値の割合まで伸び、
+   28px のつまみ（黒丸）の中心とずれるので使わず、黒丸と同じ --f から塗る */
+.dock-seek::-moz-range-track {
+  height: 4px; border-radius: 2px;
+  background: linear-gradient(to right, var(--fg) calc(14px + var(--f, 0) * (100% - 28px)), var(--line) 0);
+}
+.dock-seek::-moz-range-progress { background: none; }
 .dock-seek::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none; width: 28px; height: 44px; margin-top: -20px; border: 0;
-  background: radial-gradient(circle, var(--fg) 7px, transparent 7.5px);
+  background: none; box-shadow: none; opacity: 0;
 }
-.dock-seek::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: var(--fg); }
+.dock-seek::-moz-range-thumb { width: 28px; height: 44px; border: 0; background: none; box-shadow: none; opacity: 0; }
 .dock-seek:focus-visible { outline: none; }
-.dock-seek:focus-visible::-webkit-slider-thumb {
-  background: radial-gradient(circle, var(--fg) 7px, rgba(31, 35, 40, .3) 7.5px 10px, transparent 10.5px);
+.dock-knob {
+  position: absolute; top: 50%; left: calc(14px + var(--f, 0) * (100% - 28px));
+  width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: var(--fg); pointer-events: none;
 }
-.dock-seek:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 3px rgba(31, 35, 40, .3); }
+.dock-seek:disabled + .dock-knob { opacity: .4; }
+.dock-seek:focus-visible + .dock-knob { box-shadow: 0 0 0 3px rgba(31, 35, 40, .3); }
 
 /* 点に乗せたときの小さな表示 */
 .peek .maplibregl-popup-content {

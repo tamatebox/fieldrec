@@ -147,9 +147,35 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-/// 埋め込んだ HTML などを公開ディレクトリへ写す（中身が変わったときだけ）。
+/// 中身の短いハッシュ（FNV-1a 64bit の上 40bit を 16 進 10 桁）。アドレスに付けてキャッシュを分けるだけなので、
+/// 暗号のハッシュでなくてよい
+fn short_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:010x}", h >> 24)
+}
+
+/// HTML が読む CSS と JS のアドレスに、中身のハッシュを付ける（style.css → style.css?v=<ハッシュ>）。
+/// HTML は Cloudflare の既定ではキャッシュされずいつも新しいものが届くので、CSS・JS を変えると
+/// 新しいアドレスを読み、キャッシュに残った前のもの（同じアドレスなら最大で数時間）と混ざらない
+fn with_versions(html: &str) -> String {
+    let mut out = html.to_string();
+    for (name, body) in PUBLIC_ASSETS {
+        if name.ends_with(".js") || name.ends_with(".css") {
+            out = out.replace(&format!("{name}\""), &format!("{name}?v={}\"", short_hash(body)));
+        }
+    }
+    out
+}
+
+/// 埋め込んだ HTML などを公開ディレクトリへ写す（中身が変わったときだけ）。HTML は CSS・JS の
+/// アドレスにハッシュを付けて書く
 pub fn sync_static(public_dir: &Path) -> std::io::Result<()> {
     for (name, body) in PUBLIC_ASSETS {
+        let body = if name.ends_with(".html") { with_versions(body) } else { body.to_string() };
         let dst = public_dir.join(name);
         if std::fs::read(&dst).ok().as_deref() != Some(body.as_bytes()) {
             write_atomic(&dst, body.as_bytes())?;
@@ -401,6 +427,38 @@ mod tests {
 
     fn ids(html: &str) -> Vec<&str> {
         html.split(" id=\"").skip(1).filter_map(|s| s.split('"').next()).collect()
+    }
+
+    /// 公開ページは CSS と JS を中身のハッシュ付きのアドレスで読む（変えたら、キャッシュに残った前のものを使わない）
+    #[test]
+    fn pages_load_css_and_js_by_content_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        sync_static(dir.path()).unwrap();
+        let css = short_hash(include_str!("../web/public/style.css"));
+        let js = short_hash(include_str!("../web/public/app.js"));
+        assert_eq!(css.len(), 10);
+        assert_ne!(css, js);
+        for (page, up) in [("index.html", ""), ("en/index.html", "../")] {
+            let html = std::fs::read_to_string(dir.path().join(page)).unwrap();
+            assert_eq!(html.matches(&format!("href=\"{up}style.css?v={css}\"")).count(), 1, "{page}");
+            assert_eq!(html.matches(&format!("src=\"{up}app.js?v={js}\"")).count(), 1, "{page}");
+            assert!(!html.contains("style.css\"") && !html.contains("app.js\""), "{page}");
+        }
+        // CSS と JS は手を入れずに写す。もう一度写しても変わらない
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("app.js")).unwrap(),
+            include_str!("../web/public/app.js")
+        );
+        let before = std::fs::read(dir.path().join("index.html")).unwrap();
+        sync_static(dir.path()).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("index.html")).unwrap(), before);
+    }
+
+    #[test]
+    fn short_hash_follows_the_content() {
+        assert_eq!(short_hash("a"), short_hash("a"));
+        assert_ne!(short_hash("a"), short_hash("b"));
+        assert!(short_hash("").chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     /// 日本語と英語のページは同じ app.js が動かすので、要素の id をそろえる
